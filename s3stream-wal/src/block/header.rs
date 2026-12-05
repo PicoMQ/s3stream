@@ -2,13 +2,13 @@ use std::io;
 
 use s3stream_codec::wal_crc32;
 
-use super::device::{BLOCK, Buffer, Device};
+use super::device::{BLOCK_SIZE, Buffer, Device};
 use super::digest;
 
-pub const DEVICE_HEADER_MAGIC: u32 = 0x424C_4B57;
-pub const DEVICE_HEADER_VERSION: u32 = 1;
-pub const DEVICE_HEADER_SIZE: usize = 64;
-pub const SLOTS: u64 = 2;
+const DEVICE_HEADER_MAGIC: u32 = 0x424C_4B57;
+const DEVICE_HEADER_VERSION: u32 = 1;
+const DEVICE_HEADER_SIZE: usize = 64;
+pub const SLOT_COUNT: u64 = 2;
 
 const CRC_OFFSET: usize = DEVICE_HEADER_SIZE - 4;
 
@@ -24,7 +24,7 @@ pub struct DeviceHeader {
 }
 
 impl DeviceHeader {
-    pub fn format(
+    pub fn create(
         device: &dyn Device,
         cluster: u64,
         node_id: u32,
@@ -48,29 +48,26 @@ impl DeviceHeader {
     }
 
     pub fn load(device: &dyn Device) -> io::Result<Option<Self>> {
-        let mut slots = Buffer::zeroed(SLOTS * BLOCK);
+        let mut slots = Buffer::zeroed(SLOT_COUNT * BLOCK_SIZE);
         device.read(0, &mut slots)?;
-        let (first, second) = slots.split_at(BLOCK as usize);
+        let (first, second) = slots.split_at(BLOCK_SIZE as usize);
 
-        Ok(Self::latest(first, second))
+        Ok(Self::current(first, second))
     }
 
     pub fn store(&self, device: &dyn Device) -> io::Result<()> {
-        let mut block = Buffer::zeroed(BLOCK);
-        block.copy_from_slice(&self.marshal());
-
-        device.write(self.position(), &block)
+        device.write(self.position(), &self.marshal())
     }
 
-    pub fn latest(first: &[u8], second: &[u8]) -> Option<Self> {
+    fn current(first: &[u8], second: &[u8]) -> Option<Self> {
         [first, second]
             .into_iter()
             .filter_map(Self::unmarshal)
             .max_by_key(|header| header.sequence)
     }
 
-    pub fn position(&self) -> u64 {
-        (self.sequence % SLOTS) * BLOCK
+    fn position(&self) -> u64 {
+        (self.sequence % SLOT_COUNT) * BLOCK_SIZE
     }
 
     pub fn opened(&self, epoch: u64) -> Self {
@@ -92,8 +89,8 @@ impl DeviceHeader {
         self.trimmed(start_offset, start_offset as i64 - 1)
     }
 
-    pub fn marshal(&self) -> Vec<u8> {
-        let mut block = vec![0u8; BLOCK as usize];
+    fn marshal(&self) -> Buffer {
+        let mut block = Buffer::zeroed(BLOCK_SIZE);
         block[0..4].copy_from_slice(&DEVICE_HEADER_MAGIC.to_be_bytes());
         block[4..8].copy_from_slice(&DEVICE_HEADER_VERSION.to_be_bytes());
         block[8..16].copy_from_slice(&self.sequence.to_be_bytes());
@@ -109,7 +106,7 @@ impl DeviceHeader {
         block
     }
 
-    pub fn unmarshal(block: &[u8]) -> Option<Self> {
+    fn unmarshal(block: &[u8]) -> Option<Self> {
         let bytes = block.get(..DEVICE_HEADER_SIZE)?;
         let magic = u32::from_be_bytes(bytes[0..4].try_into().ok()?);
         let version = u32::from_be_bytes(bytes[4..8].try_into().ok()?);
@@ -148,10 +145,12 @@ pub fn cluster(cluster_id: &str) -> u64 {
 mod tests {
     use proptest::prelude::*;
 
+    use crate::testing::{garbage, reopened, stored_header};
+
     use super::super::memory::MemoryDevice;
     use super::*;
 
-    const ZERO: [u8; BLOCK as usize] = [0u8; BLOCK as usize];
+    const ZERO: [u8; BLOCK_SIZE as usize] = [0u8; BLOCK_SIZE as usize];
 
     fn header() -> DeviceHeader {
         DeviceHeader {
@@ -160,13 +159,13 @@ mod tests {
             node_id: 3,
             epoch: 7,
             capacity: 1 << 30,
-            start_offset: 8 * BLOCK,
-            trim_offset: 8 * BLOCK as i64 - 1,
+            start_offset: 8 * BLOCK_SIZE,
+            trim_offset: 8 * BLOCK_SIZE as i64 - 1,
         }
     }
 
     fn device() -> MemoryDevice {
-        MemoryDevice::new(16 * BLOCK)
+        MemoryDevice::new(16 * BLOCK_SIZE)
     }
 
     #[test]
@@ -178,7 +177,7 @@ mod tests {
     fn a_header_is_one_block_with_zeros_after_the_crc() {
         let block = header().marshal();
 
-        assert_eq!(block.len(), BLOCK as usize);
+        assert_eq!(block.len(), BLOCK_SIZE as usize);
         assert!(block[DEVICE_HEADER_SIZE..].iter().all(|byte| *byte == 0));
         assert_eq!(DeviceHeader::unmarshal(&block), Some(header()));
     }
@@ -187,21 +186,22 @@ mod tests {
     fn a_format_writes_both_slots_for_a_log_never_opened() {
         let device = device();
 
-        let formatted = DeviceHeader::format(&device, 1, 2, 16 * BLOCK, 64 * BLOCK).unwrap();
+        let formatted =
+            DeviceHeader::create(&device, 1, 2, 16 * BLOCK_SIZE, 64 * BLOCK_SIZE).unwrap();
 
         assert_eq!(device.writes(), 2);
         assert_eq!(formatted.epoch, 0);
-        assert_eq!(formatted.start_offset, 64 * BLOCK);
-        assert_eq!(formatted.trim_offset, 64 * BLOCK as i64 - 1);
+        assert_eq!(formatted.start_offset, 64 * BLOCK_SIZE);
+        assert_eq!(formatted.trim_offset, 64 * BLOCK_SIZE as i64 - 1);
         assert_eq!(DeviceHeader::load(&device).unwrap(), Some(formatted));
         let bytes = device.bytes();
-        assert!(DeviceHeader::unmarshal(&bytes[..BLOCK as usize]).is_some());
-        assert!(DeviceHeader::unmarshal(&bytes[BLOCK as usize..]).is_some());
+        assert!(DeviceHeader::unmarshal(&bytes[..BLOCK_SIZE as usize]).is_some());
+        assert!(DeviceHeader::unmarshal(&bytes[BLOCK_SIZE as usize..]).is_some());
     }
 
     #[test]
     fn a_format_at_offset_zero_has_no_trimmed_record() {
-        let formatted = DeviceHeader::format(&device(), 1, 2, 16 * BLOCK, 0).unwrap();
+        let formatted = DeviceHeader::create(&device(), 1, 2, 16 * BLOCK_SIZE, 0).unwrap();
 
         assert_eq!(formatted.trim_offset, -1);
     }
@@ -211,25 +211,24 @@ mod tests {
         let device = device();
         device.crash_at(1, vec![]);
 
-        DeviceHeader::format(&device, 1, 2, 16 * BLOCK, 64 * BLOCK).unwrap_err();
+        DeviceHeader::create(&device, 1, 2, 16 * BLOCK_SIZE, 64 * BLOCK_SIZE).unwrap_err();
 
-        let reopened = MemoryDevice::from_bytes(device.bytes());
-        let loaded = DeviceHeader::load(&reopened).unwrap().unwrap();
+        let loaded = stored_header(reopened(&device).as_ref());
         assert_eq!(loaded.sequence, 0);
-        assert_eq!(loaded.start_offset, 64 * BLOCK);
+        assert_eq!(loaded.start_offset, 64 * BLOCK_SIZE);
     }
 
     #[test]
     fn a_device_without_a_header_loads_none() {
         let blank = device();
-        let other = MemoryDevice::from_bytes(vec![0xA5; 16 * BLOCK as usize]);
+        let other = garbage(16);
 
         assert_eq!(DeviceHeader::load(&blank).unwrap(), None);
-        assert_eq!(DeviceHeader::load(&other).unwrap(), None);
+        assert_eq!(DeviceHeader::load(other.as_ref()).unwrap(), None);
     }
 
     #[test]
-    fn a_stored_header_goes_to_its_slot_and_is_loaded_when_newest() {
+    fn a_stored_header_goes_to_its_slot_and_is_loaded_when_current() {
         let device = device();
         let older = header();
         let newer = older.opened(8);
@@ -264,35 +263,37 @@ mod tests {
 
     #[test]
     fn a_reset_sets_the_trim_one_below_the_start() {
-        let reset = header().reset(64 * BLOCK);
+        let reset = header().reset(64 * BLOCK_SIZE);
 
-        assert_eq!(reset.start_offset, 64 * BLOCK);
-        assert_eq!(reset.trim_offset, 64 * BLOCK as i64 - 1);
+        assert_eq!(reset.start_offset, 64 * BLOCK_SIZE);
+        assert_eq!(reset.trim_offset, 64 * BLOCK_SIZE as i64 - 1);
     }
 
     #[test]
-    fn the_higher_sequence_is_the_latest_header() {
+    fn the_higher_sequence_is_the_current_header() {
         let older = header();
-        let newer = older.trimmed(9 * BLOCK, 9 * BLOCK as i64);
+        let newer = older.trimmed(9 * BLOCK_SIZE, 9 * BLOCK_SIZE as i64);
 
         assert_eq!(
-            DeviceHeader::latest(&newer.marshal(), &older.marshal()),
+            DeviceHeader::current(&newer.marshal(), &older.marshal()),
             Some(newer)
         );
         assert_eq!(
-            DeviceHeader::latest(&older.marshal(), &newer.marshal()),
+            DeviceHeader::current(&older.marshal(), &newer.marshal()),
             Some(newer)
         );
     }
 
     #[test]
-    fn a_torn_slot_leaves_the_other_one_latest() {
+    fn a_torn_slot_leaves_the_other_one_current() {
         let older = header();
-        let mut torn = older.trimmed(9 * BLOCK, 9 * BLOCK as i64).marshal();
+        let mut torn = older
+            .trimmed(9 * BLOCK_SIZE, 9 * BLOCK_SIZE as i64)
+            .marshal();
         torn[30] ^= 0xFF;
 
-        assert_eq!(DeviceHeader::latest(&older.marshal(), &torn), Some(older));
-        assert_eq!(DeviceHeader::latest(&torn, &ZERO), None);
+        assert_eq!(DeviceHeader::current(&older.marshal(), &torn), Some(older));
+        assert_eq!(DeviceHeader::current(&torn, &ZERO), None);
     }
 
     #[test]

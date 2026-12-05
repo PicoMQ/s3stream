@@ -6,144 +6,130 @@ use async_trait::async_trait;
 
 use crate::{ReservationService, WalError};
 
+use super::device::{CommandStatus, PersistentReservation};
 use super::digest;
 
 const REMOVE_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    Accepted,
-    Conflict,
-}
-
-pub trait PersistentReservation: Send + Sync {
-    fn register(&self, key: u64) -> io::Result<Status>;
-
-    fn replace(&self, key: u64) -> io::Result<Status>;
-
-    fn reregister(&self, key: u64) -> io::Result<Status>;
-
-    fn reserve(&self, key: u64) -> io::Result<Status>;
-
-    fn preempt_abort(&self, own_key: u64, victim_key: u64) -> io::Result<Status>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Join {
+pub enum JoinResult {
     Fresh,
     Replaced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Removal {
+enum RemoveResult {
     Removed,
     Absent,
     Lost,
 }
 
 pub struct BlockReservationService {
-    device: Arc<dyn PersistentReservation>,
+    handle: Arc<dyn PersistentReservation>,
     cluster_id: String,
     node_id: u32,
     epoch: u64,
     settle_time: Duration,
-    registration: Mutex<Option<Registration>>,
+    joined: Mutex<Option<Joined>>,
 }
 
 #[derive(Clone, Copy)]
-struct Registration {
-    since: Instant,
-    join: Join,
+struct Joined {
+    at: Instant,
+    result: JoinResult,
 }
 
 impl BlockReservationService {
     pub fn new(
-        device: Arc<dyn PersistentReservation>,
+        handle: Arc<dyn PersistentReservation>,
         cluster_id: &str,
         node_id: u32,
         epoch: u64,
         settle_time: Duration,
     ) -> Self {
         Self {
-            device,
+            handle,
             cluster_id: cluster_id.to_owned(),
             node_id,
             epoch,
             settle_time,
-            registration: Mutex::new(None),
+            joined: Mutex::new(None),
         }
     }
 
-    pub fn join(&self) -> io::Result<Join> {
+    pub fn join(&self) -> io::Result<JoinResult> {
         let own_key = self.own_key();
-        let join = match self.device.register(own_key)? {
-            Status::Accepted => Join::Fresh,
-            Status::Conflict => match self.device.replace(own_key)? {
-                Status::Accepted => Join::Replaced,
-                Status::Conflict => {
+        let result = match self.handle.register(own_key)? {
+            CommandStatus::Accepted => JoinResult::Fresh,
+            CommandStatus::Conflict => match self.handle.replace(own_key)? {
+                CommandStatus::Accepted => JoinResult::Replaced,
+                CommandStatus::Conflict => {
                     return Err(io::Error::other("the device refused the registration"));
                 }
             },
         };
-        self.device.reserve(own_key)?;
+        self.handle.reserve(own_key)?;
 
-        let registration = Registration {
-            since: Instant::now(),
-            join,
+        let joined = Joined {
+            at: Instant::now(),
+            result,
         };
-        *self.registration.lock().expect("registration poisoned") = Some(registration);
-        Ok(join)
+        *self.joined.lock().expect("join record poisoned") = Some(joined);
+        Ok(result)
     }
 
-    pub fn registered(&self) -> io::Result<bool> {
-        Ok(self.device.reregister(self.own_key())? == Status::Accepted)
+    pub fn verify_registration(&self) -> io::Result<bool> {
+        Ok(self.handle.reregister(self.own_key())? == CommandStatus::Accepted)
     }
 
-    pub fn remove(&self, node_id: u32, epoch: u64) -> io::Result<Removal> {
-        let victim_key = key(&self.cluster_id, node_id, epoch);
-        if self.device.preempt_abort(self.own_key(), victim_key)? == Status::Accepted {
-            return Ok(Removal::Removed);
+    fn remove(&self, node_id: u32, epoch: u64) -> io::Result<RemoveResult> {
+        let victim_key = reservation_key(&self.cluster_id, node_id, epoch);
+        if self.handle.preempt_abort(self.own_key(), victim_key)? == CommandStatus::Accepted {
+            return Ok(RemoveResult::Removed);
         }
 
-        if self.registered()? {
-            Ok(Removal::Absent)
+        if self.verify_registration()? {
+            Ok(RemoveResult::Absent)
         } else {
-            Ok(Removal::Lost)
+            Ok(RemoveResult::Lost)
         }
     }
 
     fn own_key(&self) -> u64 {
-        key(&self.cluster_id, self.node_id, self.epoch)
+        reservation_key(&self.cluster_id, self.node_id, self.epoch)
     }
 
-    fn registration(&self) -> io::Result<Registration> {
-        let current = *self.registration.lock().expect("registration poisoned");
-        if let Some(registration) = current {
-            return Ok(registration);
+    fn ensure_joined(&self) -> io::Result<Joined> {
+        let joined = *self.joined.lock().expect("join record poisoned");
+        if let Some(joined) = joined {
+            return Ok(joined);
         }
 
         self.join()?;
-        self.registration()
+        self.ensure_joined()
+    }
+
+    fn unsettled(&self, joined: Joined, own_log: bool) -> Duration {
+        if own_log && joined.result == JoinResult::Replaced {
+            return Duration::ZERO;
+        }
+
+        self.settle_time.saturating_sub(joined.at.elapsed())
     }
 
     async fn remove_behind_barrier(&self, node_id: u32, epoch: u64) -> Result<(), WalError> {
+        let own_log = node_id == self.node_id;
+
         for _ in 0..REMOVE_ATTEMPTS {
-            let registration = self.registration()?;
+            let joined = self.ensure_joined()?;
 
             match self.remove(node_id, epoch)? {
-                Removal::Removed => return Ok(()),
-                Removal::Lost => {
+                RemoveResult::Removed => return Ok(()),
+                RemoveResult::Lost => {
                     self.join()?;
                 }
-                Removal::Absent => {
-                    let own_log = node_id == self.node_id;
-                    if own_log && registration.join == Join::Replaced {
-                        return Ok(());
-                    }
-
-                    let unsettled = self
-                        .settle_time
-                        .saturating_sub(registration.since.elapsed());
+                RemoveResult::Absent => {
+                    let unsettled = self.unsettled(joined, own_log);
                     if unsettled.is_zero() {
                         return Ok(());
                     }
@@ -182,172 +168,19 @@ impl ReservationService for BlockReservationService {
     }
 
     async fn verify(&self, _: u32, _: u64, _: bool) -> Result<bool, WalError> {
-        Ok(self.registered()?)
+        Ok(self.verify_registration()?)
     }
 }
 
-pub fn key(cluster_id: &str, node_id: u32, epoch: u64) -> u64 {
+pub fn reservation_key(cluster_id: &str, node_id: u32, epoch: u64) -> u64 {
     digest(&format!("{cluster_id}/{node_id}/{epoch}")).max(1)
-}
-
-#[cfg(target_os = "linux")]
-pub use linux::LinuxReservation;
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::fs::{File, OpenOptions};
-    use std::io;
-    use std::os::fd::AsRawFd;
-    use std::path::Path;
-
-    use super::{PersistentReservation, Status};
-
-    const WRITE_EXCLUSIVE_ALL_REGISTRANTS: u32 = 5;
-    const IGNORE_KEY: u32 = 1;
-    const RESERVATION_CONFLICT: i32 = 0x18;
-
-    const REGISTER: u64 = request(200, size_of::<RegisterArgument>());
-    const RESERVE: u64 = request(201, size_of::<ReserveArgument>());
-    const PREEMPT_ABORT: u64 = request(204, size_of::<PreemptArgument>());
-
-    #[repr(C)]
-    struct RegisterArgument {
-        old_key: u64,
-        new_key: u64,
-        flags: u32,
-        pad: u32,
-    }
-
-    #[repr(C)]
-    struct ReserveArgument {
-        key: u64,
-        kind: u32,
-        flags: u32,
-    }
-
-    #[repr(C)]
-    struct PreemptArgument {
-        old_key: u64,
-        new_key: u64,
-        kind: u32,
-        flags: u32,
-    }
-
-    const fn request(number: u64, size: usize) -> u64 {
-        (1 << 30) | ((size as u64) << 16) | ((b'p' as u64) << 8) | number
-    }
-
-    #[allow(unsafe_code)]
-    fn command<T>(file: &File, request: u64, argument: &T) -> io::Result<Status> {
-        let status = unsafe { libc::ioctl(file.as_raw_fd(), request as _, argument as *const T) };
-
-        match status {
-            0 => Ok(Status::Accepted),
-            RESERVATION_CONFLICT => Ok(Status::Conflict),
-            status if status < 0 => Err(io::Error::last_os_error()),
-            status => Err(io::Error::other(format!(
-                "the device refused a reservation command with status {status:#x}"
-            ))),
-        }
-    }
-
-    fn register(file: &File, old_key: u64, new_key: u64, flags: u32) -> io::Result<Status> {
-        let argument = RegisterArgument {
-            old_key,
-            new_key,
-            flags,
-            pad: 0,
-        };
-
-        command(file, REGISTER, &argument)
-    }
-
-    pub struct LinuxReservation {
-        file: File,
-    }
-
-    impl LinuxReservation {
-        pub fn open(path: &Path) -> io::Result<Self> {
-            let file = OpenOptions::new().read(true).write(true).open(path)?;
-
-            Ok(Self { file })
-        }
-    }
-
-    impl PersistentReservation for LinuxReservation {
-        fn register(&self, key: u64) -> io::Result<Status> {
-            register(&self.file, 0, key, 0)
-        }
-
-        fn replace(&self, key: u64) -> io::Result<Status> {
-            register(&self.file, key, key, IGNORE_KEY)
-        }
-
-        fn reregister(&self, key: u64) -> io::Result<Status> {
-            register(&self.file, key, key, 0)
-        }
-
-        fn reserve(&self, key: u64) -> io::Result<Status> {
-            let argument = ReserveArgument {
-                key,
-                kind: WRITE_EXCLUSIVE_ALL_REGISTRANTS,
-                flags: 0,
-            };
-
-            command(&self.file, RESERVE, &argument)
-        }
-
-        fn preempt_abort(&self, own_key: u64, victim_key: u64) -> io::Result<Status> {
-            let argument = PreemptArgument {
-                old_key: own_key,
-                new_key: victim_key,
-                kind: WRITE_EXCLUSIVE_ALL_REGISTRANTS,
-                flags: 0,
-            };
-
-            command(&self.file, PREEMPT_ABORT, &argument)
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        use crate::testing::DeviceFile;
-
-        use super::super::super::device::RawDevice;
-        use super::super::BlockReservationService;
-        use super::*;
-
-        #[test]
-        fn the_requests_match_the_kernel_numbers() {
-            assert_eq!(size_of::<RegisterArgument>(), 24);
-            assert_eq!(size_of::<ReserveArgument>(), 16);
-            assert_eq!(size_of::<PreemptArgument>(), 24);
-            assert_eq!(REGISTER, 0x4018_70C8);
-            assert_eq!(RESERVE, 0x4010_70C9);
-            assert_eq!(PREEMPT_ABORT, 0x4018_70CC);
-        }
-
-        #[test]
-        fn a_peer_opens_a_device_beside_its_owner_and_a_file_takes_no_reservation() {
-            let file = DeviceFile::new("peer", 16);
-            let _owner = RawDevice::open(file.path()).unwrap();
-
-            let reservation = Arc::new(LinuxReservation::open(file.path()).unwrap());
-            let peer = BlockReservationService::new(reservation, "cluster", 2, 1, Duration::ZERO);
-
-            assert!(peer.join().is_err());
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use crate::testing::device;
+    use crate::testing::{PATH, device, host};
 
     use super::super::host::Host;
     use super::super::memory::{MemoryDevice, MemoryHost};
@@ -355,7 +188,6 @@ mod tests {
 
     const CLUSTER: &str = "cluster";
     const SETTLE: Duration = Duration::from_millis(200);
-    const PATH: &str = "/dev/wal";
 
     struct Attached {
         host: MemoryHost,
@@ -363,8 +195,8 @@ mod tests {
     }
 
     impl Attached {
-        fn registered(&self) -> Option<u64> {
-            self.host.registered(Path::new(PATH)).unwrap()
+        fn registration(&self) -> Option<u64> {
+            self.host.registration(Path::new(PATH)).unwrap()
         }
 
         fn can_write(&self) -> bool {
@@ -376,9 +208,8 @@ mod tests {
         }
     }
 
-    fn attach(device: &Arc<MemoryDevice>, host: u32, node_id: u32, epoch: u64) -> Attached {
-        let host = MemoryHost::new(host);
-        host.attach(PATH, device.clone());
+    fn attach(device: &Arc<MemoryDevice>, host_id: u32, node_id: u32, epoch: u64) -> Attached {
+        let host = host(host_id, device);
         let reservation = BlockReservationService::new(
             host.open_reservation(Path::new(PATH)).unwrap(),
             CLUSTER,
@@ -392,10 +223,10 @@ mod tests {
 
     #[test]
     fn a_key_is_the_first_eight_md5_bytes_of_cluster_node_and_epoch() {
-        assert_eq!(key("cluster", 3, 7), 0x2F81_1714_A71C_50BD);
-        assert_eq!(key("cluster", 3, 8), 0xD0B5_0408_554F_F751);
-        assert_eq!(key("cluster", 4, 7), 0x6CB7_EA88_CA2E_37CE);
-        assert_eq!(key("other", 3, 7), 0xD840_F130_B3F7_0BC5);
+        assert_eq!(reservation_key("cluster", 3, 7), 0x2F81_1714_A71C_50BD);
+        assert_eq!(reservation_key("cluster", 3, 8), 0xD0B5_0408_554F_F751);
+        assert_eq!(reservation_key("cluster", 4, 7), 0x6CB7_EA88_CA2E_37CE);
+        assert_eq!(reservation_key("other", 3, 7), 0xD840_F130_B3F7_0BC5);
     }
 
     #[test]
@@ -406,8 +237,8 @@ mod tests {
 
         let joined = owner.reservation.join().unwrap();
 
-        assert_eq!(joined, Join::Fresh);
-        assert_eq!(owner.registered(), Some(key(CLUSTER, 3, 7)));
+        assert_eq!(joined, JoinResult::Fresh);
+        assert_eq!(owner.registration(), Some(reservation_key(CLUSTER, 3, 7)));
         assert!(owner.can_write());
         assert!(!stranger.can_write());
     }
@@ -420,8 +251,11 @@ mod tests {
 
         let joined = restarted.reservation.join().unwrap();
 
-        assert_eq!(joined, Join::Replaced);
-        assert_eq!(restarted.registered(), Some(key(CLUSTER, 3, 8)));
+        assert_eq!(joined, JoinResult::Replaced);
+        assert_eq!(
+            restarted.registration(),
+            Some(reservation_key(CLUSTER, 3, 8))
+        );
     }
 
     #[test]
@@ -432,11 +266,11 @@ mod tests {
         owner.reservation.join().unwrap();
         peer.reservation.join().unwrap();
 
-        let held = owner.reservation.registered().unwrap();
+        let held = owner.reservation.verify_registration().unwrap();
         peer.reservation.remove(3, 7).unwrap();
-        let removed = owner.reservation.registered().unwrap();
+        let removed = owner.reservation.verify_registration().unwrap();
         peer.controller_reset();
-        let lapsed = peer.reservation.registered().unwrap();
+        let lapsed = peer.reservation.verify_registration().unwrap();
 
         assert!(held);
         assert!(!removed);
@@ -457,10 +291,10 @@ mod tests {
         peer.controller_reset();
         let lost = peer.reservation.remove(3, 7).unwrap();
 
-        assert_eq!(removed, Removal::Removed);
-        assert_eq!(absent, Removal::Absent);
-        assert_eq!(lost, Removal::Lost);
-        assert_eq!(owner.registered(), None);
+        assert_eq!(removed, RemoveResult::Removed);
+        assert_eq!(absent, RemoveResult::Absent);
+        assert_eq!(lost, RemoveResult::Lost);
+        assert_eq!(owner.registration(), None);
     }
 
     #[tokio::test]
@@ -511,8 +345,8 @@ mod tests {
 
         peer.reservation.acquire(3, 7, true).await.unwrap();
 
-        assert_eq!(owner.registered(), None);
-        assert!(peer.registered().is_some());
+        assert_eq!(owner.registration(), None);
+        assert!(peer.registration().is_some());
         assert!(peer.reservation.acquire(9, 9, true).await.is_err());
     }
 
@@ -525,12 +359,12 @@ mod tests {
 
         let refused = restarted.reservation.acquire(3, 7, true).await;
 
-        assert_eq!(joined, Join::Replaced);
+        assert_eq!(joined, JoinResult::Replaced);
         assert!(matches!(refused, Err(WalError::Refused(_))));
     }
 
     #[tokio::test]
-    async fn an_owner_restarted_on_its_host_needs_no_wait_to_drop_its_earlier_epoch() {
+    async fn an_owner_restarted_on_its_host_removes_its_earlier_epoch_without_waiting() {
         let device = device(1);
         attach(&device, 1, 3, 7).reservation.join().unwrap();
         let restarted = attach(&device, 1, 3, 8);
@@ -555,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_owner_removes_an_earlier_incarnation_on_another_host_at_once() {
+    async fn an_owner_removes_its_earlier_epoch_on_another_host_at_once() {
         let device = device(1);
         let earlier = attach(&device, 1, 3, 7);
         earlier.reservation.join().unwrap();
@@ -587,6 +421,6 @@ mod tests {
 
         assert!(!with_one_peer);
         assert!(with_none);
-        assert!(!owner.reservation.registered().unwrap());
+        assert!(!owner.reservation.verify_registration().unwrap());
     }
 }

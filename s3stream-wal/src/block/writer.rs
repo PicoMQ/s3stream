@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 use s3stream_codec::StreamRecordBatch;
 
-use crate::bulk::{self, BULK_HEADER_SIZE_V1};
+use crate::bulk;
 use crate::{
     AppendListener, AppendResult, PendingAppend, RecordOffset, ReservationService, WalError,
 };
@@ -17,8 +17,8 @@ use crate::{
 use super::config::BlockWalConfig;
 use super::device::{Buffer, Device};
 use super::header::DeviceHeader;
-use super::index::{Entry, Index};
-use super::ring::{Ring, bulk_size};
+use super::index::{BulkIndex, IndexedBulk};
+use super::ring::{Ring, bulk_size, first_record_offset};
 
 type Ack = oneshot::Sender<Result<AppendResult, WalError>>;
 type Completion = oneshot::Sender<Result<(), WalError>>;
@@ -31,11 +31,11 @@ pub struct BlockWalWriter {
 struct Shared {
     device: Arc<dyn Device>,
     ring: Ring,
-    reservation: Arc<dyn ReservationService>,
+    reservation_service: Arc<dyn ReservationService>,
+    listener: Arc<RwLock<Option<AppendListener>>>,
     config: BlockWalConfig,
     state: Mutex<State>,
     wake: Condvar,
-    listener: RwLock<Option<AppendListener>>,
     verified_at: Mutex<Option<Instant>>,
 }
 
@@ -44,24 +44,24 @@ struct State {
     header: DeviceHeader,
     next_offset: u64,
     confirm_offset: u64,
-    active: Active,
-    sealed: VecDeque<Sealed>,
+    active: ActiveBulk,
+    sealed: VecDeque<SealedBulk>,
     unflushed: u64,
-    index: Index,
+    index: BulkIndex,
     trims: Vec<Trim>,
     reset: Option<Completion>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Opening,
+    Recovering,
     Open,
     Fenced,
     Closing,
 }
 
 #[derive(Default)]
-struct Active {
+struct ActiveBulk {
     records: Vec<PendingRecord>,
     body_length: u64,
 }
@@ -72,7 +72,7 @@ struct PendingRecord {
     ack: Ack,
 }
 
-struct Sealed {
+struct SealedBulk {
     offset: u64,
     size: u64,
     body_length: u64,
@@ -84,11 +84,13 @@ struct Trim {
     completion: Completion,
 }
 
-enum Work {
-    Bulk { sealed: Sealed, trim_offset: i64 },
+enum Write {
+    Bulk {
+        sealed: SealedBulk,
+        trim_offset: i64,
+    },
     Trim(Vec<Trim>),
     Reset(Completion),
-    Stop,
 }
 
 #[derive(Default)]
@@ -102,28 +104,29 @@ impl BlockWalWriter {
         device: Arc<dyn Device>,
         ring: Ring,
         header: DeviceHeader,
-        reservation: Arc<dyn ReservationService>,
+        reservation_service: Arc<dyn ReservationService>,
+        listener: Arc<RwLock<Option<AppendListener>>>,
         config: BlockWalConfig,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             device,
             ring,
-            reservation,
+            reservation_service,
+            listener,
             config,
             state: Mutex::new(State {
-                phase: Phase::Opening,
+                phase: Phase::Recovering,
                 header,
                 next_offset: header.start_offset,
                 confirm_offset: header.start_offset,
-                active: Active::default(),
+                active: ActiveBulk::default(),
                 sealed: VecDeque::new(),
                 unflushed: 0,
-                index: Index::default(),
+                index: BulkIndex::default(),
                 trims: Vec::new(),
                 reset: None,
             }),
             wake: Condvar::new(),
-            listener: RwLock::new(None),
             verified_at: Mutex::new(None),
         });
 
@@ -139,61 +142,12 @@ impl BlockWalWriter {
     }
 
     pub fn submit(&self, record: StreamRecordBatch) -> Result<PendingAppend, WalError> {
-        let shared = &self.shared;
-        let limit = shared.config.max_unflushed_bytes;
         let size = bulk::frame_size(&record);
-        if size > limit {
-            return Err(WalError::RecordTooLarge { size, max: limit });
-        }
-
-        let alone = bulk_size(size);
-        let half = shared.ring.size() / 2;
-        if alone > half {
-            return Err(WalError::RecordTooLarge {
-                size: alone,
-                max: half,
-            });
-        }
-
-        let mut state = shared.state();
-        match state.phase {
-            Phase::Opening => return Err(WalError::NotInitialized),
-            Phase::Open => {}
-            Phase::Fenced => return Err(shared.fenced_error()),
-            Phase::Closing => return Err(WalError::Shutdown),
-        }
-        if state.unflushed + size > limit {
-            return Err(WalError::OverCapacity {
-                unconfirmed_bytes: state.unflushed,
-                cap_bytes: limit,
-            });
-        }
-
-        let grown = bulk_size(state.active.body_length + size);
-        if !state.active.records.is_empty() && grown > shared.config.max_bytes_in_batch {
-            state.seal();
-        }
-
-        let bulk = bulk_size(state.active.body_length + size);
-        let free = shared
-            .ring
-            .free(state.header.start_offset, state.next_offset);
-        if bulk > free {
-            return Err(WalError::OverCapacity {
-                unconfirmed_bytes: shared.ring.size() - free + bulk,
-                cap_bytes: shared.ring.size(),
-            });
-        }
+        self.shared.check_size(size)?;
 
         let (ack, durable) = oneshot::channel();
-        state
-            .active
-            .records
-            .push(PendingRecord { record, size, ack });
-        state.active.body_length += size;
-        state.unflushed += size;
-        drop(state);
-        shared.wake.notify_all();
+        self.shared.place(PendingRecord { record, size, ack })?;
+        self.shared.wake.notify_all();
 
         Ok(PendingAppend {
             durable: durable
@@ -228,10 +182,6 @@ impl BlockWalWriter {
         .await
     }
 
-    pub fn set_append_listener(&self, listener: AppendListener) {
-        *self.shared.listener.write().expect("listener poisoned") = Some(listener);
-    }
-
     pub fn confirm_offset(&self) -> RecordOffset {
         RecordOffset {
             epoch: self.shared.config.epoch,
@@ -240,7 +190,7 @@ impl BlockWalWriter {
         }
     }
 
-    pub fn entries(&self, start: u64, end: u64) -> Vec<Entry> {
+    pub fn bulks_between(&self, start: u64, end: u64) -> Vec<IndexedBulk> {
         self.shared.state().index.between(start, end).collect()
     }
 
@@ -260,11 +210,7 @@ impl BlockWalWriter {
         let (completion, completed) = oneshot::channel();
         {
             let mut state = self.shared.state();
-            match state.phase {
-                Phase::Opening | Phase::Open => {}
-                Phase::Fenced => return Err(self.shared.fenced_error()),
-                Phase::Closing => return Err(WalError::Shutdown),
-            }
+            self.shared.check_phase(state.phase)?;
 
             enqueue(&mut state, completion)?;
         }
@@ -284,7 +230,7 @@ impl State {
     fn seal(&mut self) {
         let active = std::mem::take(&mut self.active);
         let size = bulk_size(active.body_length);
-        self.sealed.push_back(Sealed {
+        self.sealed.push_back(SealedBulk {
             offset: self.next_offset,
             size,
             body_length: active.body_length,
@@ -330,52 +276,112 @@ impl Shared {
         }
     }
 
+    fn check_phase(&self, phase: Phase) -> Result<(), WalError> {
+        match phase {
+            Phase::Recovering | Phase::Open => Ok(()),
+            Phase::Fenced => Err(self.fenced_error()),
+            Phase::Closing => Err(WalError::Shutdown),
+        }
+    }
+
+    fn check_size(&self, size: u64) -> Result<(), WalError> {
+        let limit = self.config.max_unflushed_bytes;
+        if size > limit {
+            return Err(WalError::RecordTooLarge { size, max: limit });
+        }
+
+        let alone = bulk_size(size);
+        let half = self.ring.size() / 2;
+        if alone > half {
+            return Err(WalError::RecordTooLarge {
+                size: alone,
+                max: half,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn place(&self, pending: PendingRecord) -> Result<(), WalError> {
+        let mut state = self.state();
+        self.check_phase(state.phase)?;
+        if state.phase == Phase::Recovering {
+            return Err(WalError::NotInitialized);
+        }
+
+        let limit = self.config.max_unflushed_bytes;
+        if state.unflushed + pending.size > limit {
+            return Err(WalError::OverCapacity {
+                unconfirmed_bytes: state.unflushed,
+                cap_bytes: limit,
+            });
+        }
+
+        let mut size = bulk_size(state.active.body_length + pending.size);
+        if !state.active.records.is_empty() && size > self.config.max_bytes_in_batch {
+            state.seal();
+            size = bulk_size(pending.size);
+        }
+
+        let free = self.ring.free(state.header.start_offset, state.next_offset);
+        if size > free {
+            return Err(WalError::OverCapacity {
+                unconfirmed_bytes: self.ring.size() - free + size,
+                cap_bytes: self.ring.size(),
+            });
+        }
+
+        state.active.body_length += pending.size;
+        state.unflushed += pending.size;
+        state.active.records.push(pending);
+        Ok(())
+    }
+
     fn run(&self) {
-        loop {
-            match self.next_work() {
-                Work::Bulk {
+        while let Some(write) = self.next_write() {
+            match write {
+                Write::Bulk {
                     sealed,
                     trim_offset,
                 } => self.write_bulk(sealed, trim_offset),
-                Work::Trim(trims) => self.write_trim(trims),
-                Work::Reset(completion) => self.write_reset(completion),
-                Work::Stop => return,
+                Write::Trim(trims) => self.write_trim(trims),
+                Write::Reset(completion) => self.write_reset(completion),
             }
         }
     }
 
-    fn next_work(&self) -> Work {
+    fn next_write(&self) -> Option<Write> {
         let mut state = self.state();
         loop {
             if state.phase == Phase::Fenced {
-                return Work::Stop;
+                return None;
             }
 
             if let Some(completion) = state.reset.take() {
-                return Work::Reset(completion);
+                return Some(Write::Reset(completion));
             }
             if !state.trims.is_empty() {
-                return Work::Trim(std::mem::take(&mut state.trims));
+                return Some(Write::Trim(std::mem::take(&mut state.trims)));
             }
             if state.sealed.is_empty() && !state.active.records.is_empty() {
                 state.seal();
             }
             if let Some(sealed) = state.sealed.pop_front() {
                 let trim_offset = state.header.trim_offset;
-                return Work::Bulk {
+                return Some(Write::Bulk {
                     sealed,
                     trim_offset,
-                };
+                });
             }
 
             if state.phase == Phase::Closing {
-                return Work::Stop;
+                return None;
             }
             state = self.wake.wait(state).expect("writer state poisoned");
         }
     }
 
-    fn write_bulk(&self, mut sealed: Sealed, trim_offset: i64) {
+    fn encode(&self, sealed: &mut SealedBulk, trim_offset: i64) -> (Buffer, Vec<u64>) {
         sealed
             .records
             .sort_by(|a, b| bulk::order(&a.record, &b.record));
@@ -390,44 +396,50 @@ impl Shared {
         let offsets = bulk::encode(
             &mut bytes,
             &ordered,
-            sealed.offset + BULK_HEADER_SIZE_V1 as u64,
+            first_record_offset(sealed.offset),
             self.config.node_id,
             self.config.epoch,
             trim_offset,
         );
 
+        (buffer, offsets)
+    }
+
+    fn write_bulk(&self, mut sealed: SealedBulk, trim_offset: i64) {
+        let (buffer, offsets) = self.encode(&mut sealed, trim_offset);
+
         let written = self
             .ring
             .write(self.device.as_ref(), sealed.offset, &buffer);
-        if written.is_err() || !self.verified() {
-            let mut waiters = self.state().fence();
-            waiters
-                .acks
-                .extend(sealed.records.into_iter().map(|pending| pending.ack));
-            self.fail(waiters);
+        if written.is_err() || !self.verify() {
+            let acks = sealed.records.into_iter().map(|pending| pending.ack);
+            self.fence(Waiters {
+                acks: acks.collect(),
+                completions: Vec::new(),
+            });
             return;
         }
 
-        let end = sealed.offset + sealed.size;
+        let end_offset = sealed.offset + sealed.size;
         {
             let mut state = self.state();
-            state.index.push(Entry {
+            state.index.push(IndexedBulk {
                 offset: sealed.offset,
                 size: sealed.size,
-                last_record: offsets.last().copied().unwrap_or(sealed.offset),
+                last_record_offset: offsets.last().copied().unwrap_or(sealed.offset),
             });
-            state.confirm_offset = end;
+            state.confirm_offset = end_offset;
             state.unflushed -= sealed.body_length;
         }
-        self.acknowledge(sealed.records, &offsets, end);
+        self.acknowledge(sealed.records, &offsets, end_offset);
     }
 
-    fn acknowledge(&self, records: Vec<PendingRecord>, offsets: &[u64], end: u64) {
+    fn acknowledge(&self, records: Vec<PendingRecord>, offsets: &[u64], end_offset: u64) {
         let listener = self.listener.read().expect("listener poisoned").clone();
         let epoch = self.config.epoch;
 
         for (index, pending) in records.into_iter().enumerate() {
-            let next = offsets.get(index + 1).copied().unwrap_or(end);
+            let next = offsets.get(index + 1).copied().unwrap_or(end_offset);
             let result = AppendResult {
                 record_offset: RecordOffset {
                     epoch,
@@ -472,7 +484,7 @@ impl Shared {
             Some(header) => self.store(header),
             None => Ok(()),
         };
-        self.complete(trims.into_iter().map(|trim| trim.completion), written);
+        self.complete_or_fence(trims.into_iter().map(|trim| trim.completion), written);
     }
 
     fn write_reset(&self, completion: Completion) {
@@ -487,12 +499,12 @@ impl Shared {
             let mut state = self.state();
             state.next_offset = header.start_offset;
             state.confirm_offset = header.start_offset;
-            state.index = Index::default();
-            if state.phase == Phase::Opening {
+            state.index = BulkIndex::default();
+            if state.phase == Phase::Recovering {
                 state.phase = Phase::Open;
             }
         }
-        self.complete(std::iter::once(completion), written);
+        self.complete_or_fence(std::iter::once(completion), written);
     }
 
     fn store(&self, header: DeviceHeader) -> io::Result<()> {
@@ -502,20 +514,25 @@ impl Shared {
         Ok(())
     }
 
-    fn complete(&self, completions: impl Iterator<Item = Completion>, written: io::Result<()>) {
-        match written {
-            Ok(()) => completions.for_each(|completion| {
-                let _ = completion.send(Ok(()));
-            }),
-            Err(_) => {
-                let mut waiters = self.state().fence();
-                waiters.completions.extend(completions);
-                self.fail(waiters);
-            }
+    fn complete_or_fence(
+        &self,
+        completions: impl Iterator<Item = Completion>,
+        written: io::Result<()>,
+    ) {
+        if written.is_err() {
+            self.fence(Waiters {
+                acks: Vec::new(),
+                completions: completions.collect(),
+            });
+            return;
+        }
+
+        for completion in completions {
+            let _ = completion.send(Ok(()));
         }
     }
 
-    fn verified(&self) -> bool {
+    fn verify(&self) -> bool {
         let mut verified_at = self.verified_at.lock().expect("verification poisoned");
         let recent = verified_at.is_some_and(|at| at.elapsed() <= self.config.verify_interval);
         if recent {
@@ -523,7 +540,7 @@ impl Shared {
         }
 
         let started = Instant::now();
-        let verified = futures::executor::block_on(self.reservation.verify(
+        let verified = futures::executor::block_on(self.reservation_service.verify(
             self.config.node_id,
             self.config.epoch,
             false,
@@ -536,11 +553,13 @@ impl Shared {
         true
     }
 
-    fn fail(&self, waiters: Waiters) {
-        for ack in waiters.acks {
+    fn fence(&self, waiting: Waiters) {
+        let queued = self.state().fence();
+
+        for ack in waiting.acks.into_iter().chain(queued.acks) {
             let _ = ack.send(Err(self.fenced_error()));
         }
-        for completion in waiters.completions {
+        for completion in waiting.completions.into_iter().chain(queued.completions) {
             let _ = completion.send(Err(self.fenced_error()));
         }
     }
@@ -555,75 +574,72 @@ mod tests {
     use futures::executor::block_on;
     use proptest::prelude::*;
 
-    use crate::testing::{base_offsets, device, record, scan};
+    use crate::testing::{
+        BULK_HEADER, NODE, START, base_offsets, device, record, reopened, scan, stored_header,
+    };
     use crate::{NoopReservationService, RecoverResult};
 
-    use super::super::device::BLOCK;
+    use super::super::device::BLOCK_SIZE;
     use super::super::memory::MemoryDevice;
     use super::super::ring::RING_START;
     use super::*;
 
-    const NODE: u32 = 3;
-    const START: u64 = 40 * BLOCK;
-    const BULK_HEADER: u64 = BULK_HEADER_SIZE_V1 as u64;
-
     struct Log {
         device: Arc<dyn Device>,
         writer: BlockWalWriter,
+        listener: Arc<RwLock<Option<AppendListener>>>,
         recovered: Vec<RecoverResult>,
     }
 
-    impl Log {
-        fn header(&self) -> DeviceHeader {
-            DeviceHeader::load(self.device.as_ref()).unwrap().unwrap()
-        }
-    }
-
-    struct Gated {
-        inner: MemoryDevice,
-        gate: Mutex<Gate>,
+    struct HeldDevice {
+        inner: Arc<MemoryDevice>,
+        writes: Mutex<HeldWrites>,
         changed: Condvar,
     }
 
-    struct Gate {
-        open: bool,
+    #[derive(Default)]
+    struct HeldWrites {
+        held: bool,
         entered: u64,
     }
 
-    impl Gated {
+    impl HeldDevice {
         fn new(blocks: u64) -> Arc<Self> {
             Arc::new(Self {
-                inner: MemoryDevice::new(RING_START + blocks * BLOCK),
-                gate: Mutex::new(Gate {
-                    open: true,
-                    entered: 0,
-                }),
+                inner: device(blocks),
+                writes: Mutex::new(HeldWrites::default()),
                 changed: Condvar::new(),
             })
         }
 
-        fn hold(&self) {
-            self.gate.lock().unwrap().open = false;
-        }
-
-        fn release(&self) {
-            self.gate.lock().unwrap().open = true;
-            self.changed.notify_all();
-        }
-
         fn entered(&self) -> u64 {
-            self.gate.lock().unwrap().entered
+            self.writes.lock().unwrap().entered
         }
 
-        fn wait_entered(&self, count: u64) {
-            let mut gate = self.gate.lock().unwrap();
-            while gate.entered < count {
-                gate = self.changed.wait(gate).unwrap();
+        fn while_writing<S, T>(
+            &self,
+            start: impl FnOnce() -> S,
+            during: impl FnOnce() -> T,
+        ) -> (S, T) {
+            let before = self.entered();
+            self.writes.lock().unwrap().held = true;
+            let started = start();
+
+            let mut writes = self.writes.lock().unwrap();
+            while writes.entered <= before {
+                writes = self.changed.wait(writes).unwrap();
             }
+            drop(writes);
+            let result = during();
+
+            self.writes.lock().unwrap().held = false;
+            self.changed.notify_all();
+
+            (started, result)
         }
     }
 
-    impl Device for Gated {
+    impl Device for HeldDevice {
         fn size(&self) -> u64 {
             self.inner.size()
         }
@@ -633,13 +649,13 @@ mod tests {
         }
 
         fn write(&self, position: u64, bytes: &[u8]) -> io::Result<()> {
-            let mut gate = self.gate.lock().unwrap();
-            gate.entered += 1;
+            let mut writes = self.writes.lock().unwrap();
+            writes.entered += 1;
             self.changed.notify_all();
-            while !gate.open {
-                gate = self.changed.wait(gate).unwrap();
+            while writes.held {
+                writes = self.changed.wait(writes).unwrap();
             }
-            drop(gate);
+            drop(writes);
 
             self.inner.write(position, bytes)
         }
@@ -649,7 +665,7 @@ mod tests {
         BlockWalConfig {
             node_id: NODE,
             epoch,
-            max_bytes_in_batch: 4 * BLOCK,
+            max_bytes_in_batch: 4 * BLOCK_SIZE,
             max_unflushed_bytes: 1 << 20,
             ..BlockWalConfig::defaults()
         }
@@ -658,7 +674,7 @@ mod tests {
     fn open_header(device: &dyn Device, epoch: u64, start: u64) -> io::Result<DeviceHeader> {
         let earlier = match DeviceHeader::load(device)? {
             Some(header) => header,
-            None => DeviceHeader::format(device, 1, NODE, device.size(), start)?,
+            None => DeviceHeader::create(device, 1, NODE, device.size(), start)?,
         };
         let header = earlier.opened(epoch);
         header.store(device)?;
@@ -675,15 +691,41 @@ mod tests {
         let header = open_header(device.as_ref(), config.epoch, start)?;
         let (recovered, _) = scan(device.clone(), header)?;
 
-        let ring = Ring::new(header.capacity).unwrap();
-        let writer = BlockWalWriter::new(device.clone(), ring, header, reservation, config)?;
+        let listener = Arc::new(RwLock::new(None));
+        let writer = started(
+            device.clone(),
+            header,
+            reservation,
+            listener.clone(),
+            config,
+        )?;
         block_on(writer.reset())?;
 
         Ok(Log {
             device,
             writer,
+            listener,
             recovered,
         })
+    }
+
+    fn started(
+        device: Arc<dyn Device>,
+        header: DeviceHeader,
+        reservation_service: Arc<dyn ReservationService>,
+        listener: Arc<RwLock<Option<AppendListener>>>,
+        config: BlockWalConfig,
+    ) -> io::Result<BlockWalWriter> {
+        let ring = Ring::new(header.capacity).unwrap();
+
+        BlockWalWriter::new(device, ring, header, reservation_service, listener, config)
+    }
+
+    fn unreserved(device: Arc<dyn Device>, header: DeviceHeader, epoch: u64) -> BlockWalWriter {
+        let reservation_service = Arc::new(NoopReservationService);
+        let listener = Arc::new(RwLock::new(None));
+
+        started(device, header, reservation_service, listener, config(epoch)).unwrap()
     }
 
     fn open_with(device: Arc<dyn Device>, start: u64, config: BlockWalConfig) -> Log {
@@ -698,24 +740,12 @@ mod tests {
         block_on(log.writer.submit(record)?.durable)
     }
 
-    fn reopened(device: &MemoryDevice) -> Arc<MemoryDevice> {
-        Arc::new(MemoryDevice::from_bytes(device.bytes()))
-    }
-
     #[test]
-    fn appends_are_refused_before_the_first_reset() {
+    fn appends_before_the_first_reset_are_not_initialized() {
         let device = device(16);
         let header = open_header(device.as_ref(), 1, START).unwrap();
-        let ring = Ring::new(header.capacity).unwrap();
 
-        let writer = BlockWalWriter::new(
-            device,
-            ring,
-            header,
-            Arc::new(NoopReservationService),
-            config(1),
-        )
-        .unwrap();
+        let writer = unreserved(device, header, 1);
 
         assert!(matches!(
             writer.submit(record(1, 0, 10)),
@@ -752,25 +782,28 @@ mod tests {
 
         let result = append(&log, record(1, 0, 100)).unwrap();
 
-        let start = START + 16 * BLOCK;
-        assert_eq!(log.header().start_offset, start);
+        let start = START + 16 * BLOCK_SIZE;
+        assert_eq!(stored_header(log.device.as_ref()).start_offset, start);
         assert_eq!(result.record_offset.offset, start + BULK_HEADER);
-        assert_eq!(result.next_offset.offset, start + BLOCK);
-        assert_eq!(log.writer.confirm_offset().offset, start + BLOCK);
+        assert_eq!(result.next_offset.offset, start + BLOCK_SIZE);
+        assert_eq!(log.writer.confirm_offset().offset, start + BLOCK_SIZE);
     }
 
     #[test]
     fn records_submitted_during_a_write_share_the_next_bulk() {
-        let device = Gated::new(16);
+        let device = HeldDevice::new(16);
         let log = open(device.clone(), 1);
         let before = device.entered();
 
-        device.hold();
-        let first = log.writer.submit(record(1, 0, 100)).unwrap();
-        device.wait_entered(before + 1);
-        let second = log.writer.submit(record(1, 1, 100)).unwrap();
-        let third = log.writer.submit(record(1, 2, 100)).unwrap();
-        device.release();
+        let (first, (second, third)) = device.while_writing(
+            || log.writer.submit(record(1, 0, 100)).unwrap(),
+            || {
+                (
+                    log.writer.submit(record(1, 1, 100)).unwrap(),
+                    log.writer.submit(record(1, 2, 100)).unwrap(),
+                )
+            },
+        );
 
         let first = block_on(first.durable).unwrap();
         let second = block_on(second.durable).unwrap();
@@ -785,16 +818,18 @@ mod tests {
 
     #[test]
     fn a_reset_is_refused_while_a_record_waits_to_be_written() {
-        let device = Gated::new(16);
+        let device = HeldDevice::new(16);
         let log = open(device.clone(), 1);
-        let before = device.entered();
 
-        device.hold();
-        let first = log.writer.submit(record(1, 0, 100)).unwrap();
-        device.wait_entered(before + 1);
-        let second = log.writer.submit(record(1, 1, 100)).unwrap();
-        let reset = log.writer.reset().now_or_never();
-        device.release();
+        let (first, (second, reset)) = device.while_writing(
+            || log.writer.submit(record(1, 0, 100)).unwrap(),
+            || {
+                (
+                    log.writer.submit(record(1, 1, 100)).unwrap(),
+                    log.writer.reset().now_or_never(),
+                )
+            },
+        );
 
         assert!(matches!(reset, Some(Err(WalError::Refused(_)))));
         block_on(first.durable).unwrap();
@@ -803,24 +838,24 @@ mod tests {
 
     #[test]
     fn a_bulk_is_sealed_before_it_would_pass_the_limit() {
-        let device = Gated::new(32);
+        let device = HeldDevice::new(32);
         let log = open_with(
             device.clone(),
             START,
             BlockWalConfig {
-                max_bytes_in_batch: 2 * BLOCK,
+                max_bytes_in_batch: 2 * BLOCK_SIZE,
                 ..config(1)
             },
         );
-        let before = device.entered();
 
-        device.hold();
-        let first = log.writer.submit(record(1, 0, 100)).unwrap();
-        device.wait_entered(before + 1);
-        let pending: Vec<_> = (1..4)
-            .map(|base| log.writer.submit(record(1, base, 3000)).unwrap())
-            .collect();
-        device.release();
+        let (first, pending) = device.while_writing(
+            || log.writer.submit(record(1, 0, 100)).unwrap(),
+            || {
+                (1..4)
+                    .map(|base| log.writer.submit(record(1, base, 3000)).unwrap())
+                    .collect::<Vec<_>>()
+            },
+        );
 
         let first = block_on(first.durable).unwrap();
         let results: Vec<_> = pending
@@ -829,35 +864,35 @@ mod tests {
             .collect();
         let second_bulk = first.next_offset.offset;
         assert_eq!(results[0].record_offset.offset, second_bulk + BULK_HEADER);
-        assert_eq!(results[1].next_offset.offset, second_bulk + 2 * BLOCK);
+        assert_eq!(results[1].next_offset.offset, second_bulk + 2 * BLOCK_SIZE);
         assert_eq!(
             results[2].record_offset.offset,
-            second_bulk + 2 * BLOCK + BULK_HEADER
+            second_bulk + 2 * BLOCK_SIZE + BULK_HEADER
         );
     }
 
     #[test]
     fn records_in_a_bulk_are_ordered_by_stream_and_acknowledged_in_that_order() {
-        let device = Gated::new(16);
+        let device = HeldDevice::new(16);
         let log = open(device.clone(), 1);
         let heard = Arc::new(Mutex::new(Vec::new()));
         let sink = heard.clone();
-        log.writer
-            .set_append_listener(Arc::new(move |record, offset, _| {
-                sink.lock().unwrap().push((
-                    record.stream_id(),
-                    record.base_offset(),
-                    offset.offset,
-                ));
-            }));
-        let before = device.entered();
+        let listener: AppendListener = Arc::new(move |record, offset, _| {
+            sink.lock()
+                .unwrap()
+                .push((record.stream_id(), record.base_offset(), offset.offset));
+        });
+        *log.listener.write().unwrap() = Some(listener);
 
-        device.hold();
-        let first = log.writer.submit(record(9, 0, 10)).unwrap();
-        device.wait_entered(before + 1);
-        let later = log.writer.submit(record(2, 0, 10)).unwrap();
-        let earlier = log.writer.submit(record(1, 5, 10)).unwrap();
-        device.release();
+        let (first, (later, earlier)) = device.while_writing(
+            || log.writer.submit(record(9, 0, 10)).unwrap(),
+            || {
+                (
+                    log.writer.submit(record(2, 0, 10)).unwrap(),
+                    log.writer.submit(record(1, 5, 10)).unwrap(),
+                )
+            },
+        );
 
         block_on(first.durable).unwrap();
         let later = block_on(later.durable).unwrap();
@@ -877,7 +912,7 @@ mod tests {
     #[test]
     fn a_bulk_that_reaches_the_device_end_wraps_and_is_recovered() {
         let device = device(8);
-        let log = open_with(device.clone(), 6 * BLOCK, config(1));
+        let log = open_with(device.clone(), 6 * BLOCK_SIZE, config(1));
 
         let result = append(&log, record(1, 0, 10_000)).unwrap();
         log.writer.close();
@@ -885,9 +920,9 @@ mod tests {
         let ring = Ring::new(device.size()).unwrap();
         assert_eq!(
             ring.position(result.record_offset.offset - BULK_HEADER),
-            RING_START + 6 * BLOCK
+            RING_START + 6 * BLOCK_SIZE
         );
-        let again = open_with(reopened(&device), 6 * BLOCK, config(2));
+        let again = open_with(reopened(&device), 6 * BLOCK_SIZE, config(2));
         assert_eq!(base_offsets(&again.recovered), [0]);
         assert_eq!(
             again.recovered[0].record.encoded(),
@@ -896,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_ring_refuses_appends_until_a_trim_frees_space() {
+    fn a_full_ring_is_over_capacity_until_a_trim_frees_space() {
         let device = device(8);
         let log = open(device, 1);
         let results: Vec<_> = (0..8)
@@ -917,22 +952,20 @@ mod tests {
 
     #[test]
     fn space_is_not_reused_while_its_trim_is_still_being_written() {
-        let device = Gated::new(8);
+        let device = HeldDevice::new(8);
         let log = Arc::new(open(device.clone(), 1));
         let results: Vec<_> = (0..8)
             .map(|base| append(&log, record(1, base, 100)).unwrap())
             .collect();
-        let before = device.entered();
 
-        device.hold();
-        let trimming = {
-            let log = log.clone();
-            let offset = results[3].record_offset.offset;
-            std::thread::spawn(move || block_on(log.writer.trim(offset)))
-        };
-        device.wait_entered(before + 1);
-        let during = log.writer.submit(record(1, 8, 100)).err().unwrap();
-        device.release();
+        let (trimming, during) = device.while_writing(
+            || {
+                let log = log.clone();
+                let offset = results[3].record_offset.offset;
+                std::thread::spawn(move || block_on(log.writer.trim(offset)))
+            },
+            || log.writer.submit(record(1, 8, 100)).err().unwrap(),
+        );
         trimming.join().unwrap().unwrap();
 
         assert!(matches!(during, WalError::OverCapacity { .. }));
@@ -940,9 +973,9 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_bytes_are_capped() {
-        let device = Gated::new(64);
-        let frame = 24 + record(1, 0, 1000).encoded().len() as u64;
+    fn unflushed_bytes_are_capped() {
+        let device = HeldDevice::new(64);
+        let frame = bulk::frame_size(&record(1, 0, 1000));
         let log = open_with(
             device.clone(),
             START,
@@ -951,15 +984,17 @@ mod tests {
                 ..config(1)
             },
         );
-        let before = device.entered();
 
-        device.hold();
-        let first = log.writer.submit(record(1, 0, 1000)).unwrap();
-        device.wait_entered(before + 1);
-        let second = log.writer.submit(record(1, 1, 1000)).unwrap();
-        let third = log.writer.submit(record(1, 2, 1000)).unwrap();
-        let capped = log.writer.submit(record(1, 3, 1000)).err().unwrap();
-        device.release();
+        let (first, (second, third, capped)) = device.while_writing(
+            || log.writer.submit(record(1, 0, 1000)).unwrap(),
+            || {
+                (
+                    log.writer.submit(record(1, 1, 1000)).unwrap(),
+                    log.writer.submit(record(1, 2, 1000)).unwrap(),
+                    log.writer.submit(record(1, 3, 1000)).err().unwrap(),
+                )
+            },
+        );
 
         assert!(matches!(
             capped,
@@ -972,21 +1007,21 @@ mod tests {
     }
 
     #[test]
-    fn a_record_larger_than_half_the_ring_is_refused() {
+    fn a_record_larger_than_half_the_ring_is_too_large() {
         let device = device(8);
         let log = open(device, 1);
 
         let refused = log
             .writer
-            .submit(record(1, 0, 5 * BLOCK as usize))
+            .submit(record(1, 0, 5 * BLOCK_SIZE as usize))
             .err()
             .unwrap();
 
         assert!(matches!(
             refused,
-            WalError::RecordTooLarge { max, .. } if max == 4 * BLOCK
+            WalError::RecordTooLarge { max, .. } if max == 4 * BLOCK_SIZE
         ));
-        append(&log, record(1, 0, 3 * BLOCK as usize)).unwrap();
+        append(&log, record(1, 0, 3 * BLOCK_SIZE as usize)).unwrap();
     }
 
     #[test]
@@ -998,10 +1033,10 @@ mod tests {
             .collect();
 
         block_on(log.writer.trim(results[2].record_offset.offset)).unwrap();
-        let ahead = log.header();
+        let ahead = stored_header(log.device.as_ref());
         block_on(log.writer.trim(results[0].record_offset.offset)).unwrap();
 
-        assert_eq!(log.header(), ahead);
+        assert_eq!(stored_header(log.device.as_ref()), ahead);
         assert_eq!(
             ahead.start_offset,
             results[3].record_offset.offset - BULK_HEADER
@@ -1014,15 +1049,17 @@ mod tests {
 
     #[test]
     fn a_trim_inside_a_bulk_keeps_the_bulk_and_recovery_skips_what_was_trimmed() {
-        let device = Gated::new(16);
+        let device = HeldDevice::new(16);
         let log = open(device.clone(), 1);
-        let before = device.entered();
-        device.hold();
-        let first = log.writer.submit(record(1, 0, 100)).unwrap();
-        device.wait_entered(before + 1);
-        let second = log.writer.submit(record(1, 1, 100)).unwrap();
-        let third = log.writer.submit(record(1, 2, 100)).unwrap();
-        device.release();
+        let (first, (second, third)) = device.while_writing(
+            || log.writer.submit(record(1, 0, 100)).unwrap(),
+            || {
+                (
+                    log.writer.submit(record(1, 1, 100)).unwrap(),
+                    log.writer.submit(record(1, 2, 100)).unwrap(),
+                )
+            },
+        );
         block_on(first.durable).unwrap();
         let second = block_on(second.durable).unwrap();
         block_on(third.durable).unwrap();
@@ -1030,11 +1067,11 @@ mod tests {
         block_on(log.writer.trim(second.record_offset.offset)).unwrap();
 
         assert_eq!(
-            log.header().start_offset,
+            stored_header(log.device.as_ref()).start_offset,
             second.record_offset.offset - BULK_HEADER
         );
         log.writer.close();
-        let again = open(Arc::new(MemoryDevice::from_bytes(device.inner.bytes())), 2);
+        let again = open(reopened(&device.inner), 2);
         assert_eq!(base_offsets(&again.recovered), [2]);
     }
 
@@ -1050,7 +1087,7 @@ mod tests {
         block_on(log.writer.trim(last.record_offset.offset)).unwrap();
 
         assert_eq!(
-            log.header().start_offset,
+            stored_header(log.device.as_ref()).start_offset,
             log.writer.confirm_offset().offset
         );
         log.writer.close();
@@ -1058,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn a_write_error_fences_the_log() {
+    fn a_write_error_fences_the_wal() {
         let device = device(16);
         let log = open(device.clone(), 1);
         append(&log, record(1, 0, 100)).unwrap();
@@ -1084,7 +1121,55 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_header_write_fences_the_log() {
+    fn a_write_error_fences_the_appends_that_were_waiting_too() {
+        let device = HeldDevice::new(16);
+        let log = open(device.clone(), 1);
+        device.inner.crash_at(device.inner.writes(), vec![]);
+
+        let (failed, waiting) = device.while_writing(
+            || log.writer.submit(record(1, 0, 100)).unwrap(),
+            || log.writer.submit(record(1, 1, 100)).unwrap(),
+        );
+
+        assert!(matches!(
+            block_on(failed.durable),
+            Err(WalError::Fenced { .. })
+        ));
+        assert!(matches!(
+            block_on(waiting.durable),
+            Err(WalError::Fenced { .. })
+        ));
+    }
+
+    #[test]
+    fn a_record_that_seals_the_active_bulk_needs_room_only_for_itself() {
+        let device = HeldDevice::new(4);
+        let log = open_with(
+            device.clone(),
+            START,
+            BlockWalConfig {
+                max_bytes_in_batch: 2 * BLOCK_SIZE,
+                ..config(1)
+            },
+        );
+
+        let (first, rest) = device.while_writing(
+            || log.writer.submit(record(1, 0, 100)).unwrap(),
+            || {
+                (1..4)
+                    .map(|base| log.writer.submit(record(1, base, 3000)))
+                    .collect::<Vec<_>>()
+            },
+        );
+
+        block_on(first.durable).unwrap();
+        for pending in rest {
+            block_on(pending.unwrap().durable).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_header_write_fences_the_wal() {
         let device = device(16);
         let log = open(device.clone(), 1);
         let result = append(&log, record(1, 0, 100)).unwrap();
@@ -1156,14 +1241,14 @@ mod tests {
         let early = append(&log, record(1, 0, 100)).unwrap();
         log.writer.close();
         let position = ring.position(early.record_offset.offset - BULK_HEADER) as usize;
-        let stale = device.bytes()[position..position + BLOCK as usize].to_vec();
+        let stale = device.bytes()[position..position + BLOCK_SIZE as usize].to_vec();
 
         let second = reopened(&device);
         let log = open(second.clone(), 2);
         let fresh = append(&log, record(1, 1, 100)).unwrap();
         log.writer.close();
         let mut bytes = second.bytes();
-        bytes[position..position + BLOCK as usize].copy_from_slice(&stale);
+        bytes[position..position + BLOCK_SIZE as usize].copy_from_slice(&stale);
 
         let third = open(Arc::new(MemoryDevice::from_bytes(bytes)), 3);
 
@@ -1233,10 +1318,10 @@ mod tests {
     fn a_log_on_a_raw_device_is_written_trimmed_and_recovered() {
         use crate::testing::DeviceFile;
 
-        use super::super::device::RawDevice;
+        use super::super::linux::RawDevice;
 
         let file = DeviceFile::new("log", 64);
-        let device = Arc::new(RawDevice::open(file.path()).unwrap());
+        let device = Arc::new(RawDevice::open_exclusive(file.path()).unwrap());
         let log = open(device.clone(), 1);
         let results: Vec<_> = (0..6)
             .map(|base| append(&log, record(1, base, 3000 * (base as usize % 3 + 1))).unwrap())
@@ -1246,7 +1331,7 @@ mod tests {
         drop(log);
         drop(device);
 
-        let again = open(Arc::new(RawDevice::open(file.path()).unwrap()), 2);
+        let again = open(Arc::new(RawDevice::open_exclusive(file.path()).unwrap()), 2);
         again.writer.close();
 
         assert_eq!(base_offsets(&again.recovered), [2, 3, 4, 5]);
@@ -1265,7 +1350,7 @@ mod tests {
             })
         }
 
-        fn log(self: &Arc<Self>, device: Arc<dyn Device>, interval: Duration) -> Log {
+        fn open(self: &Arc<Self>, device: Arc<dyn Device>, interval: Duration) -> Log {
             let verifying = BlockWalConfig {
                 verify_interval: interval,
                 ..config(1)
@@ -1294,7 +1379,7 @@ mod tests {
     #[test]
     fn a_registration_is_verified_once_within_the_interval() {
         let reservation = Verifying::new(Ok(true));
-        let log = reservation.log(device(16), Duration::from_secs(3600));
+        let log = reservation.open(device(16), Duration::from_secs(3600));
 
         for base in 0..3 {
             append(&log, record(1, base, 100)).unwrap();
@@ -1306,7 +1391,7 @@ mod tests {
     #[test]
     fn a_stale_verification_is_renewed_before_the_next_acknowledgement() {
         let reservation = Verifying::new(Ok(true));
-        let log = reservation.log(device(16), Duration::ZERO);
+        let log = reservation.open(device(16), Duration::ZERO);
 
         for base in 0..3 {
             append(&log, record(1, base, 100)).unwrap();
@@ -1319,7 +1404,7 @@ mod tests {
     #[test]
     fn an_owner_that_lost_its_registration_never_acknowledges() {
         let reservation = Verifying::new(Ok(true));
-        let log = reservation.log(device(16), Duration::ZERO);
+        let log = reservation.open(device(16), Duration::ZERO);
         append(&log, record(1, 0, 100)).unwrap();
         *reservation.verified.lock().unwrap() = Ok(false);
 
@@ -1333,9 +1418,9 @@ mod tests {
     }
 
     #[test]
-    fn a_verification_that_fails_fences_the_log() {
+    fn a_verification_that_fails_fences_the_wal() {
         let reservation = Verifying::new(Err(()));
-        let log = reservation.log(device(16), Duration::ZERO);
+        let log = reservation.open(device(16), Duration::ZERO);
 
         let refused = append(&log, record(1, 0, 100)).err().unwrap();
 
@@ -1349,13 +1434,13 @@ mod tests {
     }
 
     #[derive(Debug, Clone)]
-    struct Generation {
+    struct Epoch {
         ops: Vec<Op>,
-        crash_write: u64,
+        write_index: u64,
         landed: Vec<u64>,
     }
 
-    fn generation() -> impl Strategy<Value = Generation> {
+    fn epoch() -> impl Strategy<Value = Epoch> {
         let op = prop_oneof![
             3 => prop::collection::vec(1usize..9000, 1..4).prop_map(Op::Burst),
             1 => (0usize..100).prop_map(Op::Trim),
@@ -1365,9 +1450,9 @@ mod tests {
             0u64..45,
             prop::collection::vec(0u64..4, 0..4),
         )
-            .prop_map(|(ops, crash_write, landed)| Generation {
+            .prop_map(|(ops, write_index, landed)| Epoch {
                 ops,
-                crash_write,
+                write_index,
                 landed,
             })
     }
@@ -1431,10 +1516,10 @@ mod tests {
             self.unplaced.extend(writes.unplaced);
 
             for (offset, bytes) in writes.acknowledged {
-                if Some(offset) > writes.attempted {
+                if Some(offset) > writes.attempted_trim {
                     self.required.insert(offset, bytes.clone());
                 }
-                if Some(offset) > writes.trimmed {
+                if Some(offset) > writes.completed_trim {
                     self.allowed.insert(offset, bytes);
                 }
             }
@@ -1445,8 +1530,8 @@ mod tests {
     struct Writes {
         acknowledged: Vec<(u64, Bytes)>,
         unplaced: Vec<Bytes>,
-        attempted: Option<u64>,
-        trimmed: Option<u64>,
+        attempted_trim: Option<u64>,
+        completed_trim: Option<u64>,
     }
 
     impl Writes {
@@ -1491,17 +1576,17 @@ mod tests {
         }
 
         fn trim(&mut self, writer: &BlockWalWriter, offset: u64) -> bool {
-            self.attempted = self.attempted.max(Some(offset));
+            self.attempted_trim = self.attempted_trim.max(Some(offset));
             if block_on(writer.trim(offset)).is_err() {
                 return false;
             }
 
-            self.trimmed = self.trimmed.max(Some(offset));
+            self.completed_trim = self.completed_trim.max(Some(offset));
             true
         }
     }
 
-    fn live(
+    fn run_epoch(
         device: &Arc<MemoryDevice>,
         epoch: u64,
         ops: Vec<Op>,
@@ -1515,14 +1600,7 @@ mod tests {
         model.check(&recovered)?;
         model.recovered(&recovered);
 
-        let writer = BlockWalWriter::new(
-            device.clone(),
-            Ring::new(header.capacity).unwrap(),
-            header,
-            Arc::new(NoopReservationService),
-            config(epoch),
-        )
-        .unwrap();
+        let writer = unreserved(device.clone(), header, epoch);
         if block_on(writer.reset()).is_err() {
             return Ok(());
         }
@@ -1540,15 +1618,15 @@ mod tests {
         Ok(())
     }
 
-    fn run(generations: Vec<Generation>) -> Result<(), TestCaseError> {
-        let mut bytes = vec![0u8; (RING_START + 16 * BLOCK) as usize];
+    fn run(epochs: Vec<Epoch>) -> Result<(), TestCaseError> {
+        let mut bytes = device(16).bytes();
         let mut model = Model::default();
 
-        for (number, generation) in generations.into_iter().enumerate() {
+        for (number, epoch) in epochs.into_iter().enumerate() {
             let device = Arc::new(MemoryDevice::from_bytes(bytes));
-            device.crash_at(generation.crash_write, generation.landed);
+            device.crash_at(epoch.write_index, epoch.landed);
 
-            live(&device, number as u64 + 1, generation.ops, &mut model)?;
+            run_epoch(&device, number as u64 + 1, epoch.ops, &mut model)?;
 
             bytes = device.bytes();
         }
@@ -1564,9 +1642,9 @@ mod tests {
 
         #[test]
         fn every_acknowledged_record_survives_any_crash(
-            generations in prop::collection::vec(generation(), 1..5),
+            epochs in prop::collection::vec(epoch(), 1..5),
         ) {
-            run(generations)?;
+            run(epochs)?;
         }
     }
 }

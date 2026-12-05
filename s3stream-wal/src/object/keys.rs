@@ -156,8 +156,6 @@ pub fn ceil_align_offset(offset: u64) -> u64 {
     offset.div_ceil(DATA_FILE_ALIGN_SIZE) * DATA_FILE_ALIGN_SIZE
 }
 
-/// Latest trim offset semantics helper: `TRIM_OFFSET_NONE` (-1) means never trimmed.
-pub use crate::bulk::TRIM_OFFSET_NONE as NO_TRIM_OFFSET;
 const _: () = assert!(TRIM_OFFSET_NONE == -1);
 
 #[cfg(test)]

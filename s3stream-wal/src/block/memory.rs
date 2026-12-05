@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::device::BLOCK;
-use super::device::{Device, check_range};
+use super::device::{
+    BLOCK_SIZE, CommandStatus, Device, PersistentReservation, check_range, floor_align,
+};
 use super::host::Host;
-use super::reservation::{PersistentReservation, Status};
 
 struct Crash {
     write_index: u64,
@@ -38,53 +38,53 @@ impl Registrants {
         !self.reserved || self.keys.contains_key(&host)
     }
 
-    fn hold(&mut self, host: u32, key: u64, accepted: bool) -> Status {
+    fn hold(&mut self, host: u32, key: u64, accepted: bool) -> CommandStatus {
         if !accepted {
-            return Status::Conflict;
+            return CommandStatus::Conflict;
         }
 
         self.keys.insert(host, key);
-        Status::Accepted
+        CommandStatus::Accepted
     }
 
-    fn register(&mut self, host: u32, key: u64) -> Status {
+    fn register(&mut self, host: u32, key: u64) -> CommandStatus {
         let current = self.keys.get(&host).copied();
 
         self.hold(host, key, current.is_none_or(|current| current == key))
     }
 
-    fn replace(&mut self, host: u32, key: u64) -> Status {
+    fn replace(&mut self, host: u32, key: u64) -> CommandStatus {
         let current = self.keys.get(&host).copied();
 
         self.hold(host, key, current.is_some())
     }
 
-    fn reregister(&mut self, host: u32, key: u64) -> Status {
+    fn reregister(&mut self, host: u32, key: u64) -> CommandStatus {
         let current = self.keys.get(&host).copied();
 
         self.hold(host, key, current == Some(key))
     }
 
-    fn reserve(&mut self, host: u32, key: u64) -> Status {
+    fn reserve(&mut self, host: u32, key: u64) -> CommandStatus {
         if self.keys.get(&host) != Some(&key) {
-            return Status::Conflict;
+            return CommandStatus::Conflict;
         }
 
         self.reserved = true;
-        Status::Accepted
+        CommandStatus::Accepted
     }
 
-    fn preempt_abort(&mut self, host: u32, own_key: u64, victim_key: u64) -> Status {
+    fn preempt_abort(&mut self, host: u32, own_key: u64, victim_key: u64) -> CommandStatus {
         if self.keys.get(&host) != Some(&own_key) {
-            return Status::Conflict;
+            return CommandStatus::Conflict;
         }
 
         let before = self.keys.len();
         self.keys.retain(|_, key| *key != victim_key);
         if self.keys.len() == before {
-            return Status::Conflict;
+            return CommandStatus::Conflict;
         }
-        Status::Accepted
+        CommandStatus::Accepted
     }
 
     fn remove(&mut self, host: u32) {
@@ -97,7 +97,7 @@ impl Registrants {
 
 impl MemoryDevice {
     pub fn new(size: u64) -> Self {
-        Self::from_bytes(vec![0u8; (size / BLOCK * BLOCK) as usize])
+        Self::from_bytes(vec![0u8; floor_align(size) as usize])
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
@@ -159,7 +159,7 @@ impl State {
         self.writes += 1;
 
         let crash = self.crash.take_if(|crash| crash.write_index == write_index);
-        let block = BLOCK as usize;
+        let block = BLOCK_SIZE as usize;
         for (index, bytes) in buffer.chunks(block).enumerate() {
             let lands = crash
                 .as_ref()
@@ -230,6 +230,12 @@ impl Handle {
 
         Ok(())
     }
+
+    fn read(&self, position: u64, buffer: &mut [u8]) -> io::Result<()> {
+        self.check_open()?;
+
+        self.device.read(position, buffer)
+    }
 }
 
 impl Process {
@@ -254,7 +260,7 @@ impl MemoryHost {
             .insert(path.into(), device);
     }
 
-    pub fn registered(&self, path: &Path) -> io::Result<Option<u64>> {
+    pub fn registration(&self, path: &Path) -> io::Result<Option<u64>> {
         let device = self.attached(path)?;
         let key = device.state().registrants.keys.get(&self.id).copied();
 
@@ -274,7 +280,7 @@ impl MemoryHost {
         Ok(())
     }
 
-    pub fn exit(&self) {
+    pub fn exit_process(&self) {
         self.process.exits.fetch_add(1, Ordering::SeqCst);
         self.process.exclusive().clear();
     }
@@ -304,7 +310,7 @@ impl MemoryHost {
 }
 
 impl Host for MemoryHost {
-    fn open(&self, path: &Path) -> io::Result<Arc<dyn Device>> {
+    fn open_exclusive(&self, path: &Path) -> io::Result<Arc<dyn Device>> {
         let handle = self.handle(path)?;
         let held = !self.process.exclusive().insert(path.to_owned());
         if held {
@@ -314,35 +320,33 @@ impl Host for MemoryHost {
             ));
         }
 
-        Ok(Arc::new(Exclusive {
+        Ok(Arc::new(ExclusiveDevice {
             handle,
             path: path.to_owned(),
         }))
     }
 
     fn open_read_only(&self, path: &Path) -> io::Result<Arc<dyn Device>> {
-        Ok(Arc::new(ReadOnly(self.handle(path)?)))
+        Ok(Arc::new(ReadOnlyDevice(self.handle(path)?)))
     }
 
     fn open_reservation(&self, path: &Path) -> io::Result<Arc<dyn PersistentReservation>> {
-        Ok(Arc::new(Registrant(self.handle(path)?)))
+        Ok(Arc::new(MemoryReservation(self.handle(path)?)))
     }
 }
 
-struct Exclusive {
+struct ExclusiveDevice {
     handle: Handle,
     path: PathBuf,
 }
 
-impl Device for Exclusive {
+impl Device for ExclusiveDevice {
     fn size(&self) -> u64 {
         self.handle.device.size()
     }
 
     fn read(&self, position: u64, buffer: &mut [u8]) -> io::Result<()> {
-        self.handle.check_open()?;
-
-        self.handle.device.read(position, buffer)
+        self.handle.read(position, buffer)
     }
 
     fn write(&self, position: u64, buffer: &[u8]) -> io::Result<()> {
@@ -354,7 +358,7 @@ impl Device for Exclusive {
     }
 }
 
-impl Drop for Exclusive {
+impl Drop for ExclusiveDevice {
     fn drop(&mut self) {
         if self.handle.check_open().is_ok() {
             self.handle.process.exclusive().remove(&self.path);
@@ -362,17 +366,15 @@ impl Drop for Exclusive {
     }
 }
 
-struct ReadOnly(Handle);
+struct ReadOnlyDevice(Handle);
 
-impl Device for ReadOnly {
+impl Device for ReadOnlyDevice {
     fn size(&self) -> u64 {
         self.0.device.size()
     }
 
     fn read(&self, position: u64, buffer: &mut [u8]) -> io::Result<()> {
-        self.0.check_open()?;
-
-        self.0.device.read(position, buffer)
+        self.0.read(position, buffer)
     }
 
     fn write(&self, _: u64, _: &[u8]) -> io::Result<()> {
@@ -383,10 +385,13 @@ impl Device for ReadOnly {
     }
 }
 
-struct Registrant(Handle);
+struct MemoryReservation(Handle);
 
-impl Registrant {
-    fn command(&self, apply: impl FnOnce(&mut Registrants, u32) -> Status) -> io::Result<Status> {
+impl MemoryReservation {
+    fn command(
+        &self,
+        apply: impl FnOnce(&mut Registrants, u32) -> CommandStatus,
+    ) -> io::Result<CommandStatus> {
         self.0.check_open()?;
         let mut state = self.0.device.state();
 
@@ -394,58 +399,58 @@ impl Registrant {
     }
 }
 
-impl PersistentReservation for Registrant {
-    fn register(&self, key: u64) -> io::Result<Status> {
+impl PersistentReservation for MemoryReservation {
+    fn register(&self, key: u64) -> io::Result<CommandStatus> {
         self.command(|registrants, host| registrants.register(host, key))
     }
 
-    fn replace(&self, key: u64) -> io::Result<Status> {
+    fn replace(&self, key: u64) -> io::Result<CommandStatus> {
         self.command(|registrants, host| registrants.replace(host, key))
     }
 
-    fn reregister(&self, key: u64) -> io::Result<Status> {
+    fn reregister(&self, key: u64) -> io::Result<CommandStatus> {
         self.command(|registrants, host| registrants.reregister(host, key))
     }
 
-    fn reserve(&self, key: u64) -> io::Result<Status> {
+    fn reserve(&self, key: u64) -> io::Result<CommandStatus> {
         self.command(|registrants, host| registrants.reserve(host, key))
     }
 
-    fn preempt_abort(&self, own_key: u64, victim_key: u64) -> io::Result<Status> {
+    fn preempt_abort(&self, own_key: u64, victim_key: u64) -> io::Result<CommandStatus> {
         self.command(|registrants, host| registrants.preempt_abort(host, own_key, victim_key))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::filled;
+    use crate::testing::{PATH, filled, host, reopened};
 
     use super::super::device::Buffer;
     use super::*;
 
     fn block(device: &MemoryDevice, index: u64) -> u8 {
-        device.bytes()[(index * BLOCK) as usize]
+        device.bytes()[(index * BLOCK_SIZE) as usize]
     }
 
     #[test]
     fn a_write_is_read_back_from_its_position() {
-        let device = MemoryDevice::new(8 * BLOCK);
+        let device = MemoryDevice::new(8 * BLOCK_SIZE);
 
-        device.write(2 * BLOCK, &filled(4, 2)).unwrap();
+        device.write(2 * BLOCK_SIZE, &filled(4, 2)).unwrap();
 
-        let mut read = Buffer::zeroed(BLOCK);
-        device.read(3 * BLOCK, &mut read).unwrap();
+        let mut read = Buffer::zeroed(BLOCK_SIZE);
+        device.read(3 * BLOCK_SIZE, &mut read).unwrap();
         assert!(read.iter().all(|byte| *byte == 4));
         assert_eq!(device.writes(), 1);
     }
 
     #[test]
     fn a_crash_lands_only_the_chosen_blocks_of_that_write() {
-        let device = MemoryDevice::new(8 * BLOCK);
+        let device = MemoryDevice::new(8 * BLOCK_SIZE);
         device.write(0, &filled(1, 1)).unwrap();
         device.crash_at(1, vec![0, 2]);
 
-        let torn = device.write(BLOCK, &filled(2, 3));
+        let torn = device.write(BLOCK_SIZE, &filled(2, 3));
 
         assert!(torn.is_err());
         assert_eq!(
@@ -456,69 +461,60 @@ mod tests {
 
     #[test]
     fn nothing_is_written_or_read_after_a_crash() {
-        let device = MemoryDevice::new(8 * BLOCK);
+        let device = MemoryDevice::new(8 * BLOCK_SIZE);
         device.crash_at(0, vec![]);
         device.write(0, &filled(1, 1)).unwrap_err();
 
-        assert!(device.write(BLOCK, &filled(2, 1)).is_err());
-        assert!(device.read(0, &mut Buffer::zeroed(BLOCK)).is_err());
+        assert!(device.write(BLOCK_SIZE, &filled(2, 1)).is_err());
+        assert!(device.read(0, &mut Buffer::zeroed(BLOCK_SIZE)).is_err());
         assert!(device.bytes().iter().all(|byte| *byte == 0));
     }
 
     #[test]
     fn the_bytes_of_a_crashed_device_open_as_a_new_one() {
-        let device = MemoryDevice::new(8 * BLOCK);
+        let device = MemoryDevice::new(8 * BLOCK_SIZE);
         device.write(0, &filled(3, 1)).unwrap();
         device.crash_at(1, vec![]);
-        device.write(BLOCK, &filled(4, 1)).unwrap_err();
+        device.write(BLOCK_SIZE, &filled(4, 1)).unwrap_err();
 
-        let reopened = MemoryDevice::from_bytes(device.bytes());
+        let reopened = reopened(&device);
 
-        let mut read = Buffer::zeroed(2 * BLOCK);
+        let mut read = Buffer::zeroed(2 * BLOCK_SIZE);
         reopened.read(0, &mut read).unwrap();
-        assert!(read[..BLOCK as usize].iter().all(|byte| *byte == 3));
-        assert!(read[BLOCK as usize..].iter().all(|byte| *byte == 0));
+        assert!(read[..BLOCK_SIZE as usize].iter().all(|byte| *byte == 3));
+        assert!(read[BLOCK_SIZE as usize..].iter().all(|byte| *byte == 0));
     }
 
     #[test]
     fn failing_reads_can_be_switched_on_and_off() {
-        let device = MemoryDevice::new(8 * BLOCK);
+        let device = MemoryDevice::new(8 * BLOCK_SIZE);
         device.fail_reads(true);
 
-        assert!(device.read(0, &mut Buffer::zeroed(BLOCK)).is_err());
+        assert!(device.read(0, &mut Buffer::zeroed(BLOCK_SIZE)).is_err());
 
         device.fail_reads(false);
-        assert!(device.read(0, &mut Buffer::zeroed(BLOCK)).is_ok());
-    }
-
-    const PATH: &str = "/dev/wal";
-
-    fn host(id: u32, device: &Arc<MemoryDevice>) -> MemoryHost {
-        let host = MemoryHost::new(id);
-        host.attach(PATH, device.clone());
-
-        host
+        assert!(device.read(0, &mut Buffer::zeroed(BLOCK_SIZE)).is_ok());
     }
 
     #[test]
     fn a_path_with_no_device_attached_does_not_open() {
         let host = MemoryHost::new(1);
 
-        let missing = host.open(Path::new(PATH)).err().unwrap();
+        let missing = host.open_exclusive(Path::new(PATH)).err().unwrap();
 
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
     fn a_device_opens_for_writing_once_per_host_until_it_is_closed() {
-        let device = Arc::new(MemoryDevice::new(8 * BLOCK));
+        let device = Arc::new(MemoryDevice::new(8 * BLOCK_SIZE));
         let (first, second) = (host(1, &device), host(2, &device));
-        let held = first.open(Path::new(PATH)).unwrap();
+        let held = first.open_exclusive(Path::new(PATH)).unwrap();
 
-        let beside = first.open(Path::new(PATH)).err().unwrap();
-        let elsewhere = second.open(Path::new(PATH));
+        let beside = first.open_exclusive(Path::new(PATH)).err().unwrap();
+        let elsewhere = second.open_exclusive(Path::new(PATH));
         drop(held);
-        let after = first.open(Path::new(PATH));
+        let after = first.open_exclusive(Path::new(PATH));
 
         assert_eq!(beside.kind(), io::ErrorKind::ResourceBusy);
         assert!(elsewhere.is_ok());
@@ -527,32 +523,32 @@ mod tests {
 
     #[test]
     fn a_reserved_device_takes_writes_only_from_registered_hosts_and_reads_from_all() {
-        let device = Arc::new(MemoryDevice::new(8 * BLOCK));
+        let device = Arc::new(MemoryDevice::new(8 * BLOCK_SIZE));
         let (first, second) = (host(1, &device), host(2, &device));
-        let registered = first.open(Path::new(PATH)).unwrap();
-        let stranger = second.open(Path::new(PATH)).unwrap();
+        let registered = first.open_exclusive(Path::new(PATH)).unwrap();
+        let stranger = second.open_exclusive(Path::new(PATH)).unwrap();
         let reservation = first.open_reservation(Path::new(PATH)).unwrap();
 
         let before = stranger.write(0, &filled(1, 1));
         reservation.register(7).unwrap();
         reservation.reserve(7).unwrap();
         let refused = stranger.write(0, &filled(2, 1));
-        let accepted = registered.write(BLOCK, &filled(3, 1));
+        let accepted = registered.write(BLOCK_SIZE, &filled(3, 1));
 
         assert!(before.is_ok());
         assert!(refused.is_err());
         assert!(accepted.is_ok());
-        assert!(stranger.read(0, &mut Buffer::zeroed(BLOCK)).is_ok());
+        assert!(stranger.read(0, &mut Buffer::zeroed(BLOCK_SIZE)).is_ok());
         assert_eq!([0, 1].map(|index| block(&device, index)), [1, 3]);
     }
 
     #[test]
     fn a_read_only_open_reads_and_never_writes() {
-        let device = Arc::new(MemoryDevice::new(8 * BLOCK));
+        let device = Arc::new(MemoryDevice::new(8 * BLOCK_SIZE));
         device.write(0, &filled(5, 1)).unwrap();
         let reader = host(1, &device).open_read_only(Path::new(PATH)).unwrap();
 
-        let mut read = Buffer::zeroed(BLOCK);
+        let mut read = Buffer::zeroed(BLOCK_SIZE);
         reader.read(0, &mut read).unwrap();
         let written = reader.write(0, &filled(6, 1)).err().unwrap();
 
@@ -563,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_controller_reset_removes_only_that_hosts_registration() {
-        let device = Arc::new(MemoryDevice::new(8 * BLOCK));
+        let device = Arc::new(MemoryDevice::new(8 * BLOCK_SIZE));
         let (first, second) = (host(1, &device), host(2, &device));
         for (host, key) in [(&first, 7), (&second, 8)] {
             let reservation = host.open_reservation(Path::new(PATH)).unwrap();
@@ -573,30 +569,30 @@ mod tests {
 
         first.controller_reset(Path::new(PATH)).unwrap();
 
-        assert_eq!(first.registered(Path::new(PATH)).unwrap(), None);
-        assert_eq!(second.registered(Path::new(PATH)).unwrap(), Some(8));
+        assert_eq!(first.registration(Path::new(PATH)).unwrap(), None);
+        assert_eq!(second.registration(Path::new(PATH)).unwrap(), Some(8));
         assert!(!first.can_write(Path::new(PATH)).unwrap());
     }
 
     #[test]
     fn an_exited_process_leaves_dead_handles_a_free_device_and_its_registration() {
-        let device = Arc::new(MemoryDevice::new(8 * BLOCK));
+        let device = Arc::new(MemoryDevice::new(8 * BLOCK_SIZE));
         let host = host(1, &device);
-        let held = host.open(Path::new(PATH)).unwrap();
+        let held = host.open_exclusive(Path::new(PATH)).unwrap();
         let reservation = host.open_reservation(Path::new(PATH)).unwrap();
         reservation.register(7).unwrap();
 
-        host.exit();
+        host.exit_process();
         let written = held.write(0, &filled(1, 1));
         let commanded = reservation.reregister(7);
-        let again = host.open(Path::new(PATH));
+        let again = host.open_exclusive(Path::new(PATH));
         drop(held);
-        let beside = host.open(Path::new(PATH)).err().unwrap();
+        let beside = host.open_exclusive(Path::new(PATH)).err().unwrap();
 
         assert!(written.is_err());
         assert!(commanded.is_err());
         assert!(again.is_ok());
         assert_eq!(beside.kind(), io::ErrorKind::ResourceBusy);
-        assert_eq!(host.registered(Path::new(PATH)).unwrap(), Some(7));
+        assert_eq!(host.registration(Path::new(PATH)).unwrap(), Some(7));
     }
 }

@@ -12,15 +12,17 @@ object WAL. Only the container is new.
 
 | Term | Meaning |
 | --- | --- |
-| Device | A raw block device, or an in-memory device in tests |
+| Device | A raw block device. A regular file also works, without reservations, for development. Tests use an in-memory device |
 | Block | 4096 bytes. Every device read and write is a whole number of blocks at a block-aligned position |
-| Device header | Two blocks at the start of the device that describe the log |
-| Ring | The rest of the device, used as a circular record area |
+| Device header | Two blocks at the start of the device that describe the log. Each block is a slot, and the valid slot with the higher sequence is the current header |
+| Ring | The rest of the device, used as a circular record area. One pass over it is a lap |
 | Bulk | One bulk header followed by framed records, written together. The object WAL stores one bulk per object |
 | Owner | The node whose WAL this is. The only node that ever writes device bytes |
 | Peer | Another node that has the device attached so it can take the WAL over |
+| Takeover | A peer reading the owner's log to recover it. The peer opens the device in recovery mode, which never writes it |
 | Host | The machine a node runs on. It opens a device by its path |
 | Registration | A host's reservation key on the device. A host without one cannot write |
+| Barrier | A condition that proves no earlier writer can still have a write acknowledged |
 
 ## Device assumptions
 
@@ -230,9 +232,9 @@ each host runs one node.
   [To verify](#to-verify-before-release).
 - A node that finds its registration on a peer's device `lost` joins again. Its settle
   time starts over.
-- A node joins its own device once, when it opens it with a freshly granted epoch. If
-  that registration is `lost`, the WAL is fenced and the node stops. It does not join
-  again under the same epoch.
+- A node joins its own device only while it opens it, at format and at start. Once its
+  log is open it never joins again. If its registration is `lost`, the WAL is fenced and
+  the node stops.
 
 Linux note: `IOC_PR_PREEMPT_ABORT` takes this node's key in `old_key` and the victim's
 key in `new_key`. A device refusal is a positive return value, `0x18` for a reservation
@@ -298,8 +300,8 @@ A peer opens the device in recovery mode. It never writes device bytes.
 1. Verify the peer's registration. Join again if it was lost.
 2. Load the current header. A device without a valid header is refused: a node that
    held streams has always formatted and opened its log, so a missing header is damage,
-   never an empty log. `cluster` and `nodeId` must be the dead node's, and `nodeEpoch`
-   must not be higher than the requested epoch.
+   never an empty log. `cluster` and `nodeId` must be the owner's, and `nodeEpoch` must
+   not be higher than the requested epoch.
 3. When `nodeEpoch` is not `0`, remove the key of that epoch. When the requested epoch
    differs, remove its key too.
 4. A [barrier](#barrier) must hold: the key was `removed`, or the peer's registration is
@@ -309,7 +311,7 @@ A peer opens the device in recovery mode. It never writes device bytes.
 7. `reset` and `trim` succeed without touching the device.
 
 A takeover is safe to repeat and safe to run twice at once. The engine drops records of
-streams the dead node no longer holds open and records below a stream's committed end
+streams the owner no longer holds open and records below a stream's committed end
 offset. This also requires the stream manager to accept a commit only at a stream's
 current end offset.
 
@@ -342,13 +344,13 @@ offset check.
 | `start` | Runs [Opening](#opening) up to the header carrying the opening epoch, or the takeover steps up to the second header load |
 | `recover` | The [Recovery](#recovery) scan as a stream |
 | `reset`, `trim` | As above for the owner. No device write in recovery mode |
-| `submit` | The [write path](#write-path). Refused before the first reset and in recovery mode |
+| `submit` | The [write path](#write-path). Fails with `NotInitialized` before the first reset and with `Refused` in recovery mode |
 | `AppendResult.next_offset` | The next frame's offset, or the end of the bulk for its last record |
 | `confirm_offset` | The end of the last bulk whose write completed |
 | `get`, `get_range` | Direct reads located through the bulk index, with the same frame checks as recovery |
 | `metadata` | The device header's `nodeId` and `nodeEpoch` |
 | `shutdown_gracefully` | Seals and writes the active bulk, waits for the in-flight write, then closes the device |
-| `ReservationService::acquire` | Join, when called for the caller's own identity. Remove behind a barrier, when called for a failover |
+| `ReservationService::acquire` | Join, when called for the caller's own identity. Remove behind a barrier, when called with `failover`, for a takeover or for the owner's earlier epoch |
 | `ReservationService::verify` | Verify |
 
 ## Configuration
@@ -424,12 +426,12 @@ Appends through the block WAL, 1 KiB records unless noted, `m7g.large`:
 | 16, 16 KiB records | 10,872 | 1.4 ms | 2.3 ms |
 
 - One producer already issues about 1,000 writes per second, the provisioned IOPS, so
-  its tail is the volume throttling.
+  its tail is the device throttling.
 - A verification took 0.25 ms at the median and counts against the provisioned IOPS.
   Verifying on every acknowledgement halved the append rate.
 - The device reports no volatile write cache and takes a write of up to 256 KiB as one
   command.
-- A new volume read as zeros only in its first 4 KiB. The rest read as other bytes.
+- A new device read as zeros only in its first 4 KiB. The rest read as other bytes.
 - A takeover's fence, from join to the second header read, took about 3 ms.
 - An owner was fenced mid-stream 12 times by a takeover, with 1 and 64 producers. Every
   acknowledged record was recovered in order, and the owner failed with `Fenced` within
@@ -439,7 +441,7 @@ Appends through the block WAL, 1 KiB records unless noted, `m7g.large`:
 - Recovery scanned 1.8 million records in 7.8 seconds.
 - A second process could not open a device its owner held, and failed with `EBUSY`.
 - A controller reset on a registered host removed only that host's registration.
-- A registration was still present after its process was killed, after the volume was
+- A registration was still present after its process was killed, after the device was
   detached from its instance, and after its instance was stopped.
 - A host with no registration failed to verify, with and without a reservation present.
 - An unprivileged process and a default container could register, preempt and write.
@@ -450,7 +452,7 @@ Appends through the block WAL, 1 KiB records unless noted, `m7g.large`:
 | --- | --- |
 | Can a write submitted before a controller reset or reboot become visible after it | The settle time |
 | Does a killed process exit only after its in-flight write | The `replaced` barrier |
-| Do two pods on different nodes get working reservations on a shared raw block volume | Kubernetes support |
+| Do two containers on different hosts get working reservations on a shared raw block device | Container platforms |
 | Do SCSI persistent reservations behave the same through the same calls | Azure and SAN support |
 | Does a reserve succeed when another registrant already holds the All Registrants reservation | Whether join can fail on a refused reserve, which would also catch a reservation of another type |
 | Does a second, non-exclusive open of a device succeed on the host that holds it exclusively | The owner's reservation handle |
@@ -462,21 +464,24 @@ Appends through the block WAL, 1 KiB records unless noted, `m7g.large`:
 | Path | Owns |
 | --- | --- |
 | `bulk.rs` | The bulk header, the record order inside a bulk, the size of a frame and of an encoded bulk, and encoding and decoding a whole bulk. The object WAL builds its bulks here, and its bytes do not change. Record frames stay in `s3stream-codec` |
-| `block/device.rs` | The block size, the device trait, the block-aligned buffer, and the raw device: exclusive open for the owner, read-only open for a takeover scan. The only code that calls the operating system for I/O |
-| `block/host.rs` | The host trait: open a device path for writing, for reading, or for reservation calls. The Linux host, and the current host of the process |
+| `block/mod.rs` | The exported names, and the digest that names a cluster and a registration |
+| `block/device.rs` | The block size and alignment, the device trait, the reservation commands a device takes, and the block-aligned buffer |
+| `block/host.rs` | The host trait: open a device path exclusively, read only, or for reservation calls. The current host of the process |
+| `block/linux.rs` | The raw device, the reservation handle and the host on Linux. The only code that calls the operating system, and the only `unsafe` code |
 | `block/memory.rs` | The in-memory device, which can tear a write, fail reads and crash, and the in-memory host. Several in-memory hosts can attach one device, which then holds their registrations and refuses writes as a reserved device does |
-| `block/header.rs` | The device header: its two slots, format, load and store |
-| `block/ring.rs` | Offset to position, reads and writes at an offset across the device end, free space, the size of a bulk on the device, the start of the next lap |
+| `block/header.rs` | The device header: its two slots, creating, loading and storing it |
+| `block/ring.rs` | Offset to position, reads and writes at an offset across the device end, free space, the size of a bulk on the device, the offset of its first record, the start of the next lap |
 | `block/index.rs` | The bulk index |
 | `block/writer.rs` | Sealing and writing bulks, limits, acknowledging in order, and every header write after the log is opened |
-| `block/recover.rs` | The recovery scan and its result: the end of the log and the bulk index |
-| `block/reservation.rs` | Join, verify, remove and the barrier, as a `ReservationService`. The Linux reservation handle, which holds the only `unsafe` code |
+| `block/recover.rs` | The recovery scan, which yields the records and builds the bulk index |
+| `block/reservation.rs` | Join, verify, remove and the barrier, as a `ReservationService` |
 | `block/config.rs` | The configuration, its URI and the reservation mode |
 | `block/service.rs` | `WriteAheadLog` for a device: format, opening and takeover, and the constructors that open a device path on a host as owner or for a takeover |
 
 A request the WAL will not serve fails with `Refused`: a device that is not formatted, a
-header that names another cluster or node, an append in recovery mode, a read at an
-offset that holds no record.
+header that names another cluster or node, a capacity that does not fit the device, a
+takeover whose barrier does not hold yet, an append in recovery mode, a reset while
+appends are in flight, a read at an offset that holds no record.
 
 ## Tests
 

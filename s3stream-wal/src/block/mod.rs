@@ -1,34 +1,26 @@
-pub mod config;
-pub mod device;
-pub mod header;
-pub mod host;
-pub mod index;
-pub mod memory;
-pub mod recover;
-pub mod reservation;
-pub mod ring;
-pub mod service;
-pub mod writer;
+pub(crate) mod config;
+pub(crate) mod device;
+pub(crate) mod header;
+pub(crate) mod host;
+pub(crate) mod index;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+pub(crate) mod memory;
+pub(crate) mod recover;
+pub(crate) mod reservation;
+pub(crate) mod ring;
+pub(crate) mod service;
+pub(crate) mod writer;
 
 use md5::{Digest, Md5};
 
-pub use config::{BlockWalConfig, PROTOCOL, Reservation};
-#[cfg(target_os = "linux")]
-pub use device::RawDevice;
-pub use device::{BLOCK, Buffer, Device};
-pub use header::DeviceHeader;
-pub use host::Host;
-#[cfg(target_os = "linux")]
-pub use host::LinuxHost;
-pub use index::{Entry, Index};
+pub use config::{BlockWalConfig, PROTOCOL, ReservationMode};
+pub use device::{BLOCK_SIZE, CommandStatus, Device, PersistentReservation};
+pub use host::{Host, current_host};
 pub use memory::{MemoryDevice, MemoryHost};
-pub use recover::{Scan, Scanned};
-#[cfg(target_os = "linux")]
-pub use reservation::LinuxReservation;
-pub use reservation::{BlockReservationService, PersistentReservation};
-pub use ring::{RING_START, Ring};
+pub use reservation::{BlockReservationService, JoinResult, reservation_key};
+pub use ring::RING_START;
 pub use service::BlockWalService;
-pub use writer::BlockWalWriter;
 
 fn digest(text: &str) -> u64 {
     let digest = Md5::digest(text.as_bytes());

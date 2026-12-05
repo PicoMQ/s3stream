@@ -255,16 +255,6 @@ pub struct ObjectStoreAdapter {
     bucket_id: i16,
 }
 
-fn fsync(uri: &IdUri) -> Result<bool, ObjectError> {
-    match uri.extension_str("fsync") {
-        None | Some("true") => Ok(true),
-        Some("false") => Ok(false),
-        Some(other) => Err(ObjectError::InvalidFormat {
-            reason: format!("fsync must be true or false, not {other}"),
-        }),
-    }
-}
-
 impl ObjectStoreAdapter {
     /// Build from an s3stream bucket URI (`IdURI` format: `{id}@{scheme}://{bucket}?k=v`).
     ///
@@ -282,7 +272,7 @@ impl ObjectStoreAdapter {
             "file" => std::sync::Arc::new(
                 object_store::local::LocalFileSystem::new_with_prefix(&uri.path)
                     .map_err(ObjectError::Backend)?
-                    .with_fsync(fsync(&uri)?),
+                    .with_fsync(fsync_enabled(&uri)?),
             ),
             "mem" => std::sync::Arc::new(object_store::memory::InMemory::new()),
             other => {
@@ -303,6 +293,16 @@ impl ObjectStoreAdapter {
 
     pub fn object_store(&self) -> std::sync::Arc<dyn object_store::ObjectStore> {
         self.inner.clone()
+    }
+}
+
+fn fsync_enabled(uri: &IdUri) -> Result<bool, ObjectError> {
+    match uri.extension_str("fsync") {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(ObjectError::InvalidFormat {
+            reason: format!("fsync must be true or false, not {other}"),
+        }),
     }
 }
 
@@ -609,8 +609,19 @@ mod tests {
     }
 
     #[test]
-    fn a_file_bucket_syncs_its_writes_unless_told_not_to() {
-        let fsync = |uri: &str| fsync(&IdUri::parse(uri).unwrap());
+    fn a_numeric_parameter_parses_only_from_digits() {
+        let uri = IdUri::parse("1@file:///tmp/bucket?size=4096&unit=8g&empty=&sign=-1").unwrap();
+
+        assert_eq!(uri.extension_number::<u64>("size"), Some(4096));
+        assert_eq!(uri.extension_number::<u64>("unit"), None);
+        assert_eq!(uri.extension_number::<u64>("empty"), None);
+        assert_eq!(uri.extension_number::<i64>("sign"), None);
+        assert_eq!(uri.extension_number::<u64>("absent"), None);
+    }
+
+    #[test]
+    fn fsync_is_on_for_a_file_bucket_unless_the_uri_turns_it_off() {
+        let fsync = |uri: &str| fsync_enabled(&IdUri::parse(uri).unwrap());
 
         assert!(fsync("1@file:///tmp/bucket").unwrap());
         assert!(fsync("1@file:///tmp/bucket?fsync=true").unwrap());

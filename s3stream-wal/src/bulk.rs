@@ -179,6 +179,10 @@ pub fn encode(
 
 pub fn decode(bulk: &Bytes) -> Option<Vec<RecoverResult>> {
     let header = BulkHeader::unmarshal(bulk).ok()?;
+    if header.magic != BULK_HEADER_MAGIC_V1 {
+        return None;
+    }
+
     let body_end = BULK_HEADER_SIZE_V1.checked_add(usize::try_from(header.body_length).ok()?)?;
     let mut frames = bulk.slice(BULK_HEADER_SIZE_V1..body_end.min(bulk.len()));
     if frames.len() as u64 != header.body_length {
@@ -257,6 +261,17 @@ mod tests {
         assert_eq!(parsed.size(), BULK_HEADER_SIZE_V0);
         assert_eq!(parsed.start_offset, 123);
         assert_eq!(parsed.trim_offset, TRIM_OFFSET_NONE);
+    }
+
+    #[test]
+    fn a_bulk_under_a_version_0_header_does_not_decode() {
+        let only = record(1, 0, 100);
+        let mut buf = BytesMut::new();
+        encode(&mut buf, &[&only], 4096, 3, 7, -1);
+        let mut bytes = buf.to_vec();
+        bytes[..4].copy_from_slice(&BULK_HEADER_MAGIC_V0.to_be_bytes());
+
+        assert!(decode(&Bytes::from(bytes)).is_none());
     }
 
     #[test]

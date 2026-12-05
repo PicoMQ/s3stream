@@ -5,10 +5,10 @@ use async_trait::async_trait;
 
 use s3stream_object::MemoryObjectStorage;
 
-use crate::block::{BLOCK, BlockWalConfig, BlockWalService, MemoryDevice, RING_START};
+use crate::block::{BlockWalConfig, BlockWalService, MemoryDevice};
 use crate::memory::MemoryWriteAheadLog;
 use crate::object::{ObjectWalConfig, ObjectWalService};
-use crate::testing::{base_offsets, drain, record};
+use crate::testing::{base_offsets, device, drain, record};
 use crate::{AppendResult, NoopReservationService, RecoverResult, WriteAheadLog};
 
 #[async_trait]
@@ -71,7 +71,7 @@ fn object() -> Object {
 }
 
 fn block() -> Block {
-    Block(Arc::new(MemoryDevice::new(RING_START + 256 * BLOCK)))
+    Block(device(256))
 }
 
 async fn ready(backing: &dyn Backing, epoch: u64) -> (Arc<dyn WriteAheadLog>, Vec<RecoverResult>) {
@@ -196,7 +196,7 @@ async fn records_are_read_back_by_offset(backing: &dyn Backing) {
     );
 }
 
-async fn appends_are_refused_after_shutdown(backing: &dyn Backing) {
+async fn appends_after_shutdown_fail(backing: &dyn Backing) {
     let (wal, _) = ready(backing, 1).await;
     appended(wal.as_ref(), 1).await;
 
@@ -247,8 +247,8 @@ macro_rules! contract {
             }
 
             #[tokio::test]
-            async fn appends_are_refused_after_shutdown() {
-                super::appends_are_refused_after_shutdown(&$backing).await;
+            async fn appends_after_shutdown_fail() {
+                super::appends_after_shutdown_fail(&$backing).await;
             }
         }
     };

@@ -26,7 +26,7 @@ v1 object:  {nodePrefix}{epoch}/wal/{startOffset}-{endOffset}
 
 ## WAL object layout
 
-Each WAL object = `WALObjectHeader` + concatenated records.
+Each WAL object = a bulk header (`WALObjectHeader` upstream) + concatenated records.
 
 Header v1 (magic `0xEDCBA987`, 48 bytes) — v0 (magic `0x12345678`, 40 bytes) lacks trimOffset:
 

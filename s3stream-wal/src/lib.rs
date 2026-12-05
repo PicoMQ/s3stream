@@ -116,7 +116,8 @@ pub trait ReservationService: Send + Sync {
     async fn verify(&self, node_id: u32, epoch: u64, failover: bool) -> Result<bool, WalError>;
 }
 
-/// No-op reservation service for tests.
+/// A reservation service that reserves nothing, for a WAL with no other writer
+/// and for tests.
 pub struct NoopReservationService;
 
 #[async_trait]

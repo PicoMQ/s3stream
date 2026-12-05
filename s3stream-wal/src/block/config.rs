@@ -7,7 +7,7 @@ use crate::{OpenMode, WalError};
 pub const PROTOCOL: &str = "block";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reservation {
+pub enum ReservationMode {
     Device,
     None,
 }
@@ -25,7 +25,7 @@ pub struct BlockWalConfig {
     pub max_unflushed_bytes: u64,
     pub verify_interval: Duration,
     pub settle_time: Duration,
-    pub reservation: Reservation,
+    pub reservation_mode: ReservationMode,
 }
 
 impl BlockWalConfig {
@@ -42,7 +42,7 @@ impl BlockWalConfig {
             max_unflushed_bytes: 256 * 1024 * 1024,
             verify_interval: Duration::from_millis(1000),
             settle_time: Duration::from_millis(5000),
-            reservation: Reservation::Device,
+            reservation_mode: ReservationMode::Device,
         }
     }
 
@@ -75,9 +75,9 @@ impl BlockWalConfig {
             config.settle_time = Duration::from_millis(millis);
         }
 
-        config.reservation = match parsed.extension_str("reservation") {
-            None | Some("device") => Reservation::Device,
-            Some("none") => Reservation::None,
+        config.reservation_mode = match parsed.extension_str("reservation") {
+            None | Some("device") => ReservationMode::Device,
+            Some("none") => ReservationMode::None,
             Some(other) => {
                 return Err(WalError::Refused(format!(
                     "reservation must be device or none, not {other}"
@@ -109,7 +109,7 @@ mod tests {
         assert_eq!(config.max_unflushed_bytes, 268_435_456);
         assert_eq!(config.verify_interval, Duration::from_millis(1000));
         assert_eq!(config.settle_time, Duration::from_millis(5000));
-        assert_eq!(config.reservation, Reservation::Device);
+        assert_eq!(config.reservation_mode, ReservationMode::Device);
     }
 
     #[test]
@@ -140,15 +140,15 @@ mod tests {
     #[test]
     fn a_reservation_is_device_unless_the_uri_says_none() {
         let reservation =
-            |uri: &str| BlockWalConfig::from_uri(uri).map(|config| config.reservation);
+            |uri: &str| BlockWalConfig::from_uri(uri).map(|config| config.reservation_mode);
 
         assert_eq!(
             reservation("0@block:///dev/wal?reservation=device").unwrap(),
-            Reservation::Device
+            ReservationMode::Device
         );
         assert_eq!(
             reservation("0@block:///dev/wal?reservation=none").unwrap(),
-            Reservation::None
+            ReservationMode::None
         );
         assert!(matches!(
             reservation("0@block:///dev/wal?reservation=off"),
@@ -157,8 +157,12 @@ mod tests {
     }
 
     #[test]
-    fn a_uri_without_an_id_is_refused() {
+    fn a_uri_without_an_id_does_not_parse() {
         assert!(BlockWalConfig::from_uri("block:///dev/wal").is_err());
+    }
+
+    #[test]
+    fn a_uri_of_another_protocol_is_refused() {
         assert!(matches!(
             BlockWalConfig::from_uri("0@s3://bucket"),
             Err(WalError::Refused(_))
