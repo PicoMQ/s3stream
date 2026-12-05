@@ -83,7 +83,9 @@ impl BlockReservationService {
                 }
             },
         };
-        self.handle.reserve(own_key)?;
+        if self.handle.reserve(own_key)? == CommandStatus::Conflict {
+            return Err(io::Error::other("the device refused the reservation"));
+        }
 
         let joined = Joined {
             at: Instant::now(),
@@ -256,6 +258,44 @@ mod tests {
         assert_eq!(owner.registration(), Some(reservation_key(CLUSTER, 3, 7)));
         assert!(owner.can_write());
         assert!(!stranger.can_write());
+    }
+
+    struct RefusedReserve(Arc<dyn PersistentReservation>);
+
+    impl PersistentReservation for RefusedReserve {
+        fn register(&self, key: u64) -> io::Result<CommandStatus> {
+            self.0.register(key)
+        }
+
+        fn replace(&self, key: u64) -> io::Result<CommandStatus> {
+            self.0.replace(key)
+        }
+
+        fn reregister(&self, key: u64) -> io::Result<CommandStatus> {
+            self.0.reregister(key)
+        }
+
+        fn reserve(&self, _key: u64) -> io::Result<CommandStatus> {
+            Ok(CommandStatus::Conflict)
+        }
+
+        fn preempt_abort(&self, own_key: u64, victim_key: u64) -> io::Result<CommandStatus> {
+            self.0.preempt_abort(own_key, victim_key)
+        }
+    }
+
+    #[test]
+    fn a_join_fails_when_the_device_refuses_the_reserve() {
+        let device = device(1);
+        let host = host(1, &device);
+        let handle = host.open_reservation(Path::new(PATH)).unwrap();
+        let reservation =
+            BlockReservationService::new(Arc::new(RefusedReserve(handle)), CLUSTER, 3, 7, SETTLE);
+
+        let refused = reservation.join().unwrap_err();
+
+        assert!(refused.to_string().contains("refused the reservation"));
+        assert!(reservation.joined.lock().unwrap().is_none());
     }
 
     #[test]

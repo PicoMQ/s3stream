@@ -42,6 +42,9 @@ The protocol is correct on a device that behaves as follows.
 6. Re-registering a key over itself fails when the host is not registered, whether or
    not a reservation exists.
 7. A block that was never written may read as any bytes.
+8. A registered host's reserve of the All Registrants type succeeds, whether or not a
+   reservation of that type exists. It fails for a host that is not registered, and on a
+   device that holds a reservation of another type.
 
 ## Device layout
 
@@ -227,9 +230,9 @@ each host runs one node.
 
 - A node records when it joined each device. Its registration is settled once the
   settle time has passed since that join and a verification still succeeds.
-- Join does not act on the result of its reserve. A node that was removed between its
-  register and its reserve fails its next verification. See
-  [To verify](#to-verify-before-release).
+- Join fails when the device refuses its reserve. Either the node was removed between
+  its register and its reserve, or the device holds a reservation of another type and
+  is not this cluster's to use.
 - A node that finds its registration on a peer's device `lost` joins again. Its settle
   time starts over.
 - A node joins its own device only while it opens it, at format and at start. Once its
@@ -445,6 +448,20 @@ Appends through the block WAL, 1 KiB records unless noted, `m7g.large`:
   detached from its instance, and after its instance was stopped.
 - A host with no registration failed to verify, with and without a reservation present.
 - An unprivileged process and a default container could register, preempt and write.
+- A reserve of the All Registrants type succeeded for a registered host when another
+  host already held it, and when the host held it itself. A reserve of another type, and
+  a reserve from a host with no registration, failed with a reservation conflict.
+- A second, non-exclusive open succeeded on the host that held the device exclusively,
+  and a registration through it was accepted. A second exclusive open failed with
+  `EBUSY`.
+- Three nodes in default containers on three hosts, each owning one device and attached
+  to all three, registered on every device. Each device reported the All Registrants
+  reservation with three registrants.
+- A host whose key had been removed could still read the device and could not write it.
+- An owner frozen for longer than its node timeout was taken over by a peer in 190 ms.
+  When it was resumed it failed with `Fenced` within one second.
+- An owner killed with `SIGKILL` was serving again 4 seconds later, with every
+  acknowledged record.
 
 ## To verify before release
 
@@ -452,10 +469,7 @@ Appends through the block WAL, 1 KiB records unless noted, `m7g.large`:
 | --- | --- |
 | Can a write submitted before a controller reset or reboot become visible after it | The settle time |
 | Does a killed process exit only after its in-flight write | The `replaced` barrier |
-| Do two containers on different hosts get working reservations on a shared raw block device | Container platforms |
 | Do SCSI persistent reservations behave the same through the same calls | Azure and SAN support |
-| Does a reserve succeed when another registrant already holds the All Registrants reservation | Whether join can fail on a refused reserve, which would also catch a reservation of another type |
-| Does a second, non-exclusive open of a device succeed on the host that holds it exclusively | The owner's reservation handle |
 
 ## Code layout
 
