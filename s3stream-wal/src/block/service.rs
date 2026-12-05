@@ -63,13 +63,7 @@ impl BlockWalService {
         let path = Path::new(&config.path);
         let device = host.open_exclusive(path)?;
         let reservation_service: Arc<dyn ReservationService> = match config.reservation_mode {
-            ReservationMode::Device => Arc::new(BlockReservationService::new(
-                host.open_reservation(path)?,
-                &config.cluster_id,
-                config.node_id,
-                config.epoch,
-                config.settle_time,
-            )),
+            ReservationMode::Device => Arc::new(BlockReservationService::open(host, &config)?),
             ReservationMode::None => Arc::new(NoopReservationService),
         };
         config.open_mode = OpenMode::ReadWrite;

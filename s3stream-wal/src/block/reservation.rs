@@ -1,4 +1,5 @@
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -6,8 +7,10 @@ use async_trait::async_trait;
 
 use crate::{ReservationService, WalError};
 
+use super::config::BlockWalConfig;
 use super::device::{CommandStatus, PersistentReservation};
 use super::digest;
+use super::host::Host;
 
 const REMOVE_ATTEMPTS: usize = 3;
 
@@ -40,6 +43,18 @@ struct Joined {
 }
 
 impl BlockReservationService {
+    pub fn open(host: &dyn Host, config: &BlockWalConfig) -> io::Result<Self> {
+        let handle = host.open_reservation(Path::new(&config.path))?;
+
+        Ok(Self::new(
+            handle,
+            &config.cluster_id,
+            config.node_id,
+            config.epoch,
+            config.settle_time,
+        ))
+    }
+
     pub fn new(
         handle: Arc<dyn PersistentReservation>,
         cluster_id: &str,
