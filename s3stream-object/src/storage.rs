@@ -255,15 +255,25 @@ pub struct ObjectStoreAdapter {
     bucket_id: i16,
 }
 
+fn fsync(uri: &IdUri) -> Result<bool, ObjectError> {
+    match uri.extension_str("fsync") {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(ObjectError::InvalidFormat {
+            reason: format!("fsync must be true or false, not {other}"),
+        }),
+    }
+}
+
 impl ObjectStoreAdapter {
     /// Build from an s3stream bucket URI (`IdURI` format: `{id}@{scheme}://{bucket}?k=v`).
     ///
     /// Supported protocols:
     /// - `s3`: AWS S3 or compatible. Honors `region`, `endpoint`, `pathStyle`,
     ///   `s3Express` query builder chain).
-    /// - `file`: local filesystem rooted at the path. Honors `fsync`: with
-    ///   `fsync=true`, a completed write has been synced to disk with its parent
-    ///   directory, so it survives a power loss; the default skips that (dev/test).
+    /// - `file`: local filesystem rooted at the path. A completed write has been
+    ///   synced to disk with its parent directory, so it survives a power loss.
+    ///   `fsync=false` skips that, for data that may be lost.
     /// - `mem`: in-memory backend (tests).
     pub fn from_bucket_uri(uri: &str) -> Result<Self, ObjectError> {
         let uri = IdUri::parse(uri)?;
@@ -272,7 +282,7 @@ impl ObjectStoreAdapter {
             "file" => std::sync::Arc::new(
                 object_store::local::LocalFileSystem::new_with_prefix(&uri.path)
                     .map_err(ObjectError::Backend)?
-                    .with_fsync(uri.extension_bool("fsync", false)),
+                    .with_fsync(fsync(&uri)?),
             ),
             "mem" => std::sync::Arc::new(object_store::memory::InMemory::new()),
             other => {
@@ -596,6 +606,17 @@ mod tests {
         assert_eq!(adapter.bucket_id(), 3);
         adapter.readiness_check().await.unwrap();
         contract(&adapter).await;
+    }
+
+    #[test]
+    fn a_file_bucket_syncs_its_writes_unless_told_not_to() {
+        let fsync = |uri: &str| fsync(&IdUri::parse(uri).unwrap());
+
+        assert!(fsync("1@file:///tmp/bucket").unwrap());
+        assert!(fsync("1@file:///tmp/bucket?fsync=true").unwrap());
+        assert!(!fsync("1@file:///tmp/bucket?fsync=false").unwrap());
+        assert!(fsync("1@file:///tmp/bucket?fsync=no").is_err());
+        assert!(ObjectStoreAdapter::from_bucket_uri("1@file:///tmp?fsync=no").is_err());
     }
 
     #[tokio::test]
