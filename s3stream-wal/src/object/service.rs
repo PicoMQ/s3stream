@@ -10,10 +10,10 @@ use tokio::sync::Mutex;
 use s3stream_codec::{StreamRecordBatch, decode_record};
 use s3stream_object::{ObjectStorage, ReadOptions, ThrottleStrategy};
 
+use crate::bulk::BULK_HEADER_SIZE_V1;
 use crate::{PendingAppend, RecordOffset, RecoverStream, WalError, WalMetadata, WriteAheadLog};
 
 use super::config::ObjectWalConfig;
-use super::header::WAL_HEADER_SIZE_V1;
 use super::keys::{
     DATA_FILE_ALIGN_SIZE, TRIM_RECORD_SENTINEL, floor_align_offset, gen_object_path_v1_aligned,
     node_prefix, parse_wal_objects,
@@ -58,7 +58,7 @@ impl WalReader {
     async fn get(&self, offset: RecordOffset) -> Result<StreamRecordBatch, WalError> {
         let object_start = floor_align_offset(offset.offset);
         let object_path = gen_object_path_v1_aligned(&self.node_prefix, offset.epoch, object_start);
-        let relative_start = offset.offset - object_start + WAL_HEADER_SIZE_V1 as u64;
+        let relative_start = offset.offset - object_start + BULK_HEADER_SIZE_V1 as u64;
         let buf = self
             .storage
             .range_read(
@@ -114,7 +114,7 @@ impl WalReader {
                 let object_start = floor_align_offset(next_get_offset);
                 let object_path =
                     gen_object_path_v1_aligned(&self.node_prefix, *epoch, object_start);
-                let relative_start = next_get_offset - object_start + WAL_HEADER_SIZE_V1 as u64;
+                let relative_start = next_get_offset - object_start + BULK_HEADER_SIZE_V1 as u64;
                 let storage = Arc::clone(&self.storage);
                 let options = self.read_options();
                 let read_from = next_get_offset;

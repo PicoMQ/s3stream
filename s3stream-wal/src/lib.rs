@@ -2,14 +2,21 @@
 //!
 //! Specification: `specification/wal-protocol.md`.
 //!
-//! The WAL is a per-node, single-writer, epoch-fenced durability buffer. v1 ships the
-//! object WAL (`object` module). The trait keeps the slot open for a block-device WAL.
-//! `memory` provides an in-process implementation for tests and emulation.
+//! The WAL is a per-node, single-writer, epoch-fenced durability buffer. `object` keeps
+//! it as objects in a bucket, `block` keeps it on a raw block device
+//! (`specification/block-wal-protocol.md`), and `memory` is an in-process implementation
+//! for tests and emulation.
 
+pub mod block;
+pub mod bulk;
+#[cfg(test)]
+mod contract;
 pub mod error;
 pub mod factory;
 pub mod memory;
 pub mod object;
+#[cfg(test)]
+mod testing;
 
 use std::pin::Pin;
 

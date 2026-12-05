@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Write-ahead log trait and object WAL implementation for s3stream"
+description = "Write-ahead log trait with object and block device implementations for s3stream"
 repository.workspace = true
 
 [dependencies]
@@ -19,6 +19,9 @@ futures = { workspace = true }
 md-5 = { workspace = true }
 hex = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

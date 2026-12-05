@@ -224,6 +224,13 @@ impl IdUri {
             .map(|(_, v)| v.as_str())
     }
 
+    pub fn extension_number<T: std::str::FromStr>(&self, key: &str) -> Option<T> {
+        let value = self.extension_str(key)?;
+        let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+
+        digits.then(|| value.parse().ok()).flatten()
+    }
+
     pub fn extension_bool(&self, key: &str, default: bool) -> bool {
         self.extension_str(key)
             .map(|v| v.eq_ignore_ascii_case("true"))

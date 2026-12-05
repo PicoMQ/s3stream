@@ -21,6 +21,9 @@ pub enum WalError {
     #[error("recovery: {0}")]
     Recovery(String),
 
+    #[error("refused: {0}")]
+    Refused(String),
+
     #[error("WAL shut down")]
     Shutdown,
 
