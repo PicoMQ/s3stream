@@ -1076,6 +1076,7 @@ mod tests {
         *log.listener.write().unwrap() = Some(listener);
 
         let failed = append(&log, record(1, 0, 100)).err().unwrap();
+        log.writer.close();
 
         assert!(matches!(failed, WalError::Fenced { .. }));
         assert!(matches!(
