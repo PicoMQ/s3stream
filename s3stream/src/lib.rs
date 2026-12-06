@@ -53,9 +53,11 @@ pub use s3stream_object::{ObjectStorage as ObjectStorageTrait, S3ObjectMetadata}
 // scheme and path/error types.
 pub use s3stream_object::{IdUri, MemoryObjectStorage, ObjectStoreAdapter};
 pub use s3stream_object::{ObjectError, ObjectPath, gen_object_key};
+pub use s3stream_wal::disk;
 pub use s3stream_wal::object::{ObjectReservationService, ObjectWalConfig, ObjectWalService};
 pub use s3stream_wal::{
-    OpenMode, ReservationService, WalError, WriteAheadLog as WriteAheadLogTrait,
+    NoopReservationService, OpenMode, ReservationService, WalError,
+    WriteAheadLog as WriteAheadLogTrait,
 };
 
 /// A wired, started engine: storage pipeline + stream client + compaction.
