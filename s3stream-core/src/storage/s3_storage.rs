@@ -662,11 +662,6 @@ impl StorageInner {
         }
     }
 
-    fn poison(&self, reason: String) {
-        let reason = self.poisoned.get_or_init(|| reason);
-        self.reject_backoff(reason);
-    }
-
     /// Complete the append once the WAL reports durability.
     fn spawn_durable_ack(
         self: &Arc<Self>,
@@ -1053,10 +1048,10 @@ async fn commit_worker(
             }
             Err(reason) => {
                 tracing::error!(%reason, "[FATAL] commit stream set object failed; poisoning commit pipeline");
+                let _ = inner.poisoned.set(reason.clone());
                 context.cf.complete(Err(reason.clone()));
-                context.trim_cf.complete(Err(reason.clone()));
+                context.trim_cf.complete(Err(reason));
                 inner.remove_inflight(&context);
-                inner.poison(reason);
             }
         }
     }
@@ -1312,6 +1307,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fenced_commit_refuses_later_appends() {
+        let manager = MemoryMetadataManager::new();
+        let fenced = Arc::new(FencedObjects(manager.clone()));
+        let h = harness_with(S3StorageConfig::test_defaults(), manager, fenced);
+        h.storage.startup().await.unwrap();
+        let stream = open_stream(&h.manager).await;
+        h.storage
+            .append(AppendContext::default(), record(stream, 0, 1, &[0; 16]))
+            .await
+            .unwrap();
+
+        let upload = h.storage.force_upload(MATCH_ALL_STREAMS).await;
+        let late = h
+            .storage
+            .append(AppendContext::default(), record(stream, 1, 1, &[1; 16]))
+            .await;
+
+        assert!(upload.is_err());
+        assert!(late.unwrap_err().to_string().contains("node 1 is fenced"));
+        h.storage.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_fenced_commit_fails_the_appends_waiting_for_cache_space() {
         let mut config = S3StorageConfig::test_defaults();
         config.wal_cache_size = 32 * 1024;
@@ -1334,13 +1352,8 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), futures::future::join_all(pending))
                 .await
                 .expect("appends waited for cache space that never frees");
-        let late = h
-            .storage
-            .append(AppendContext::default(), record(stream, 100, 1, &[0; 16]))
-            .await;
 
         assert!(settled.iter().any(Result::is_err));
-        assert!(late.unwrap_err().to_string().contains("node 1 is fenced"));
         tokio::time::timeout(Duration::from_secs(10), h.storage.shutdown())
             .await
             .expect("shutdown hung");
