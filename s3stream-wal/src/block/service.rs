@@ -331,7 +331,6 @@ fn random_offset() -> u64 {
 mod tests {
     use futures::StreamExt;
 
-    use crate::bulk::BULK_HEADER_SIZE_V1;
     use crate::testing::{
         NODE, PATH, base_offsets, device, drain, garbage, host, record, stored_header,
     };

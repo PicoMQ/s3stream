@@ -685,6 +685,10 @@ mod tests {
         started(device, header, listener, config(epoch)).unwrap()
     }
 
+    fn open(device: Arc<dyn Device>, epoch: u64) -> Log {
+        open_with(device, START, config(epoch))
+    }
+
     fn append(log: &Log, record: StreamRecordBatch) -> Result<AppendResult, WalError> {
         block_on(log.writer.submit(record)?.durable)
     }
