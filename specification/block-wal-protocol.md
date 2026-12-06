@@ -462,13 +462,24 @@ Appends through the block WAL, 1 KiB records unless noted, `m7g.large`:
   When it was resumed it failed with `Fenced` within one second.
 - An owner killed with `SIGKILL` was serving again 4 seconds later, with every
   acknowledged record.
+- A process killed with `SIGKILL` during a 16 MiB direct synchronous write exited only
+  after the write, in 100 of 100 rounds. It was in uninterruptible sleep when killed.
+  The exit took 294 ms on average and 636 ms at most, and no byte of the write landed
+  after it.
+- A controller reset during a 16 MiB write, 6 times. Each time parts of the write still
+  landed after the reset began, the last one 0.2 seconds after it began. The write then
+  failed with a reservation conflict. Writes submitted after the reset were refused and
+  a peer never saw them.
+- Three nodes with 4 GiB rings under about 180 MiB/s of appends, with one ring written
+  more than twelve times over. One node at a time was frozen, powered off, killed or cut
+  off from its metadata, then two nodes were frozen together, then all three were killed
+  at once. Every acknowledged record was read back exactly once.
 
 ## To verify before release
 
 | Question | Why it matters |
 | --- | --- |
-| Can a write submitted before a controller reset or reboot become visible after it | The settle time |
-| Does a killed process exit only after its in-flight write | The `replaced` barrier |
+| Can a write submitted before a reboot become visible after it | The settle time. A controller reset was measured, a reboot was not |
 | Do SCSI persistent reservations behave the same through the same calls | Azure and SAN support |
 
 ## Code layout
