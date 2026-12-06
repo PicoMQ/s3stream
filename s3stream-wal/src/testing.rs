@@ -34,8 +34,8 @@ pub fn reopened(device: &MemoryDevice) -> Arc<MemoryDevice> {
     Arc::new(MemoryDevice::from_bytes(device.bytes()))
 }
 
-pub fn host(id: u32, device: &Arc<MemoryDevice>) -> MemoryHost {
-    let host = MemoryHost::new(id);
+pub fn host(device: &Arc<MemoryDevice>) -> MemoryHost {
+    let host = MemoryHost::new();
     host.attach(PATH, device.clone());
 
     host

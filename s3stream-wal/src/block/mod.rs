@@ -7,18 +7,16 @@ pub(crate) mod index;
 pub(crate) mod linux;
 pub(crate) mod memory;
 pub(crate) mod recover;
-pub(crate) mod reservation;
 pub(crate) mod ring;
 pub(crate) mod service;
 pub(crate) mod writer;
 
 use md5::{Digest, Md5};
 
-pub use config::{BlockWalConfig, PROTOCOL, ReservationMode};
-pub use device::{BLOCK_SIZE, CommandStatus, Device, PersistentReservation};
+pub use config::{BlockWalConfig, PROTOCOL};
+pub use device::{BLOCK_SIZE, Device};
 pub use host::{Host, current_host};
 pub use memory::{MemoryDevice, MemoryHost};
-pub use reservation::{BlockReservationService, JoinResult, reservation_key};
 pub use ring::RING_START;
 pub use service::BlockWalService;
 

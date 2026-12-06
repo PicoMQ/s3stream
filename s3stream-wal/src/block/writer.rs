@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
-use std::time::Instant;
 
 use futures::FutureExt;
 use tokio::sync::oneshot;
@@ -10,9 +9,7 @@ use tokio::sync::oneshot;
 use s3stream_codec::StreamRecordBatch;
 
 use crate::bulk;
-use crate::{
-    AppendListener, AppendResult, PendingAppend, RecordOffset, ReservationService, WalError,
-};
+use crate::{AppendListener, AppendResult, PendingAppend, RecordOffset, WalError};
 
 use super::config::BlockWalConfig;
 use super::device::{Buffer, Device};
@@ -31,12 +28,10 @@ pub struct BlockWalWriter {
 struct Shared {
     device: Arc<dyn Device>,
     ring: Ring,
-    reservation_service: Arc<dyn ReservationService>,
     listener: Arc<RwLock<Option<AppendListener>>>,
     config: BlockWalConfig,
     state: Mutex<State>,
     wake: Condvar,
-    verified_at: Mutex<Option<Instant>>,
 }
 
 struct State {
@@ -104,14 +99,12 @@ impl BlockWalWriter {
         device: Arc<dyn Device>,
         ring: Ring,
         header: DeviceHeader,
-        reservation_service: Arc<dyn ReservationService>,
         listener: Arc<RwLock<Option<AppendListener>>>,
         config: BlockWalConfig,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             device,
             ring,
-            reservation_service,
             listener,
             config,
             state: Mutex::new(State {
@@ -127,7 +120,6 @@ impl BlockWalWriter {
                 reset: None,
             }),
             wake: Condvar::new(),
-            verified_at: Mutex::new(None),
         });
 
         let worker = Arc::clone(&shared);
@@ -411,7 +403,7 @@ impl Shared {
         let written = self
             .ring
             .write(self.device.as_ref(), sealed.offset, &buffer);
-        if written.is_err() || !self.verify() {
+        if written.is_err() {
             let acks = sealed.records.into_iter().map(|pending| pending.ack);
             self.fence(Waiters {
                 acks: acks.collect(),
@@ -532,27 +524,6 @@ impl Shared {
         }
     }
 
-    fn verify(&self) -> bool {
-        let mut verified_at = self.verified_at.lock().expect("verification poisoned");
-        let recent = verified_at.is_some_and(|at| at.elapsed() <= self.config.verify_interval);
-        if recent {
-            return true;
-        }
-
-        let started = Instant::now();
-        let verified = futures::executor::block_on(self.reservation_service.verify(
-            self.config.node_id,
-            self.config.epoch,
-            false,
-        ));
-        if !matches!(verified, Ok(true)) {
-            return false;
-        }
-
-        *verified_at = Some(started);
-        true
-    }
-
     fn fence(&self, waiting: Waiters) {
         let queued = self.state().fence();
 
@@ -568,16 +539,15 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::time::Duration;
 
     use bytes::Bytes;
     use futures::executor::block_on;
     use proptest::prelude::*;
 
+    use crate::RecoverResult;
     use crate::testing::{
         BULK_HEADER, NODE, START, base_offsets, device, record, reopened, scan, stored_header,
     };
-    use crate::{NoopReservationService, RecoverResult};
 
     use super::super::device::BLOCK_SIZE;
     use super::super::memory::MemoryDevice;
@@ -682,58 +652,37 @@ mod tests {
         Ok(header)
     }
 
-    fn open_reserved(
-        device: Arc<dyn Device>,
-        start: u64,
-        reservation: Arc<dyn ReservationService>,
-        config: BlockWalConfig,
-    ) -> Result<Log, WalError> {
-        let header = open_header(device.as_ref(), config.epoch, start)?;
-        let (recovered, _) = scan(device.clone(), header)?;
+    fn open_with(device: Arc<dyn Device>, start: u64, config: BlockWalConfig) -> Log {
+        let header = open_header(device.as_ref(), config.epoch, start).unwrap();
+        let (recovered, _) = scan(device.clone(), header).unwrap();
 
         let listener = Arc::new(RwLock::new(None));
-        let writer = started(
-            device.clone(),
-            header,
-            reservation,
-            listener.clone(),
-            config,
-        )?;
-        block_on(writer.reset())?;
+        let writer = started(device.clone(), header, listener.clone(), config).unwrap();
+        block_on(writer.reset()).unwrap();
 
-        Ok(Log {
+        Log {
             device,
             writer,
             listener,
             recovered,
-        })
+        }
     }
 
     fn started(
         device: Arc<dyn Device>,
         header: DeviceHeader,
-        reservation_service: Arc<dyn ReservationService>,
         listener: Arc<RwLock<Option<AppendListener>>>,
         config: BlockWalConfig,
     ) -> io::Result<BlockWalWriter> {
         let ring = Ring::new(header.capacity).unwrap();
 
-        BlockWalWriter::new(device, ring, header, reservation_service, listener, config)
+        BlockWalWriter::new(device, ring, header, listener, config)
     }
 
-    fn unreserved(device: Arc<dyn Device>, header: DeviceHeader, epoch: u64) -> BlockWalWriter {
-        let reservation_service = Arc::new(NoopReservationService);
+    fn unopened(device: Arc<dyn Device>, header: DeviceHeader, epoch: u64) -> BlockWalWriter {
         let listener = Arc::new(RwLock::new(None));
 
-        started(device, header, reservation_service, listener, config(epoch)).unwrap()
-    }
-
-    fn open_with(device: Arc<dyn Device>, start: u64, config: BlockWalConfig) -> Log {
-        open_reserved(device, start, Arc::new(NoopReservationService), config).unwrap()
-    }
-
-    fn open(device: Arc<dyn Device>, epoch: u64) -> Log {
-        open_with(device, START, config(epoch))
+        started(device, header, listener, config(epoch)).unwrap()
     }
 
     fn append(log: &Log, record: StreamRecordBatch) -> Result<AppendResult, WalError> {
@@ -745,7 +694,7 @@ mod tests {
         let device = device(16);
         let header = open_header(device.as_ref(), 1, START).unwrap();
 
-        let writer = unreserved(device, header, 1);
+        let writer = unopened(device, header, 1);
 
         assert!(matches!(
             writer.submit(record(1, 0, 10)),
@@ -1337,96 +1286,6 @@ mod tests {
         assert_eq!(base_offsets(&again.recovered), [2, 3, 4, 5]);
     }
 
-    struct Verifying {
-        verified: Mutex<Result<bool, ()>>,
-        calls: Mutex<usize>,
-    }
-
-    impl Verifying {
-        fn new(verified: Result<bool, ()>) -> Arc<Self> {
-            Arc::new(Self {
-                verified: Mutex::new(verified),
-                calls: Mutex::new(0),
-            })
-        }
-
-        fn open(self: &Arc<Self>, device: Arc<dyn Device>, interval: Duration) -> Log {
-            let verifying = BlockWalConfig {
-                verify_interval: interval,
-                ..config(1)
-            };
-
-            open_reserved(device, START, self.clone(), verifying).unwrap()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ReservationService for Verifying {
-        async fn acquire(&self, _: u32, _: u64, _: bool) -> Result<(), WalError> {
-            Ok(())
-        }
-
-        async fn verify(&self, _: u32, _: u64, _: bool) -> Result<bool, WalError> {
-            *self.calls.lock().unwrap() += 1;
-
-            self.verified
-                .lock()
-                .unwrap()
-                .map_err(|()| WalError::Recovery("the device did not answer".into()))
-        }
-    }
-
-    #[test]
-    fn a_registration_is_verified_once_within_the_interval() {
-        let reservation = Verifying::new(Ok(true));
-        let log = reservation.open(device(16), Duration::from_secs(3600));
-
-        for base in 0..3 {
-            append(&log, record(1, base, 100)).unwrap();
-        }
-
-        assert_eq!(*reservation.calls.lock().unwrap(), 1);
-    }
-
-    #[test]
-    fn a_stale_verification_is_renewed_before_the_next_acknowledgement() {
-        let reservation = Verifying::new(Ok(true));
-        let log = reservation.open(device(16), Duration::ZERO);
-
-        for base in 0..3 {
-            append(&log, record(1, base, 100)).unwrap();
-            std::thread::sleep(Duration::from_millis(2));
-        }
-
-        assert_eq!(*reservation.calls.lock().unwrap(), 3);
-    }
-
-    #[test]
-    fn an_owner_that_lost_its_registration_never_acknowledges() {
-        let reservation = Verifying::new(Ok(true));
-        let log = reservation.open(device(16), Duration::ZERO);
-        append(&log, record(1, 0, 100)).unwrap();
-        *reservation.verified.lock().unwrap() = Ok(false);
-
-        let refused = append(&log, record(1, 1, 100)).err().unwrap();
-
-        assert!(matches!(refused, WalError::Fenced { .. }));
-        assert!(matches!(
-            log.writer.submit(record(1, 2, 100)),
-            Err(WalError::Fenced { .. })
-        ));
-    }
-
-    #[test]
-    fn a_verification_that_fails_fences_the_wal() {
-        let reservation = Verifying::new(Err(()));
-        let log = reservation.open(device(16), Duration::ZERO);
-
-        let refused = append(&log, record(1, 0, 100)).err().unwrap();
-
-        assert!(matches!(refused, WalError::Fenced { .. }));
-    }
-
     #[derive(Debug, Clone)]
     enum Op {
         Burst(Vec<usize>),
@@ -1600,7 +1459,7 @@ mod tests {
         model.check(&recovered)?;
         model.recovered(&recovered);
 
-        let writer = unreserved(device.clone(), header, epoch);
+        let writer = unopened(device.clone(), header, epoch);
         if block_on(writer.reset()).is_err() {
             return Ok(());
         }

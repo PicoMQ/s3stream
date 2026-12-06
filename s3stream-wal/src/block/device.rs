@@ -19,24 +19,6 @@ pub trait Device: Send + Sync {
     fn write(&self, position: u64, bytes: &[u8]) -> io::Result<()>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandStatus {
-    Accepted,
-    Conflict,
-}
-
-pub trait PersistentReservation: Send + Sync {
-    fn register(&self, key: u64) -> io::Result<CommandStatus>;
-
-    fn replace(&self, key: u64) -> io::Result<CommandStatus>;
-
-    fn reregister(&self, key: u64) -> io::Result<CommandStatus>;
-
-    fn reserve(&self, key: u64) -> io::Result<CommandStatus>;
-
-    fn preempt_abort(&self, own_key: u64, victim_key: u64) -> io::Result<CommandStatus>;
-}
-
 pub struct Buffer {
     bytes: Vec<u8>,
     start: usize,

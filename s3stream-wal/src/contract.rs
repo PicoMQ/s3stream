@@ -9,7 +9,7 @@ use crate::block::{BlockWalConfig, BlockWalService, MemoryDevice};
 use crate::memory::MemoryWriteAheadLog;
 use crate::object::{ObjectWalConfig, ObjectWalService};
 use crate::testing::{base_offsets, device, drain, record};
-use crate::{AppendResult, NoopReservationService, RecoverResult, WriteAheadLog};
+use crate::{AppendResult, RecoverResult, WriteAheadLog};
 
 #[async_trait]
 trait Backing: Send + Sync {
@@ -55,7 +55,7 @@ impl Backing for Block {
             ..BlockWalConfig::defaults()
         };
 
-        let wal = BlockWalService::new(self.0.clone(), Arc::new(NoopReservationService), config);
+        let wal = BlockWalService::new(self.0.clone(), config);
         wal.format().await.unwrap();
         wal.start().await.unwrap();
         Arc::new(wal)

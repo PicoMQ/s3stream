@@ -12,25 +12,21 @@ use s3stream_codec::StreamRecordBatch;
 
 use crate::bulk;
 use crate::{
-    AppendListener, NoopReservationService, OpenMode, PendingAppend, RecordOffset, RecoverResult,
-    RecoverStream, ReservationService, WalError, WalMetadata, WriteAheadLog,
+    AppendListener, PendingAppend, RecordOffset, RecoverResult, RecoverStream, WalError,
+    WalMetadata, WriteAheadLog,
 };
 
-use super::config::{BlockWalConfig, ReservationMode};
+use super::config::BlockWalConfig;
 use super::device::{Device, floor_align};
 use super::header::{self, DeviceHeader};
 use super::host::Host;
 use super::index::{BulkIndex, IndexedBulk};
 use super::recover::Scan;
-use super::reservation::BlockReservationService;
 use super::ring::Ring;
 use super::writer::BlockWalWriter;
 
-const TAKEOVER_ATTEMPTS: usize = 3;
-
 pub struct BlockWalService {
     device: Arc<dyn Device>,
-    reservation_service: Arc<dyn ReservationService>,
     config: BlockWalConfig,
     opened: OnceLock<Opened>,
     scanned: Arc<Mutex<Option<BulkIndex>>>,
@@ -40,18 +36,13 @@ pub struct BlockWalService {
 struct Opened {
     header: DeviceHeader,
     ring: Ring,
-    writer: Option<Arc<BlockWalWriter>>,
+    writer: Arc<BlockWalWriter>,
 }
 
 impl BlockWalService {
-    pub fn new(
-        device: Arc<dyn Device>,
-        reservation_service: Arc<dyn ReservationService>,
-        config: BlockWalConfig,
-    ) -> Self {
+    pub fn new(device: Arc<dyn Device>, config: BlockWalConfig) -> Self {
         Self {
             device,
-            reservation_service,
             config,
             opened: OnceLock::new(),
             scanned: Arc::new(Mutex::new(None)),
@@ -59,27 +50,10 @@ impl BlockWalService {
         }
     }
 
-    pub fn open_owner(host: &dyn Host, mut config: BlockWalConfig) -> io::Result<Self> {
-        let path = Path::new(&config.path);
-        let device = host.open_exclusive(path)?;
-        let reservation_service: Arc<dyn ReservationService> = match config.reservation_mode {
-            ReservationMode::Device => Arc::new(BlockReservationService::open(host, &config)?),
-            ReservationMode::None => Arc::new(NoopReservationService),
-        };
-        config.open_mode = OpenMode::ReadWrite;
+    pub fn open(host: &dyn Host, config: BlockWalConfig) -> io::Result<Self> {
+        let device = host.open_exclusive(Path::new(&config.path))?;
 
-        Ok(Self::new(device, reservation_service, config))
-    }
-
-    pub fn open_takeover(
-        host: &dyn Host,
-        mut config: BlockWalConfig,
-        reservation_service: Arc<dyn ReservationService>,
-    ) -> io::Result<Self> {
-        let device = host.open_read_only(Path::new(&config.path))?;
-        config.open_mode = OpenMode::Recovery;
-
-        Ok(Self::new(device, reservation_service, config))
+        Ok(Self::new(device, config))
     }
 
     pub async fn format(&self) -> Result<(), WalError> {
@@ -89,7 +63,6 @@ impl BlockWalService {
 
         let capacity = floor_align(self.config.capacity.unwrap_or(self.device.size()));
         Ring::fit(capacity, self.device.as_ref())?;
-        self.join().await?;
 
         let device = self.device.clone();
         let cluster = header::cluster(&self.config.cluster_id);
@@ -102,9 +75,8 @@ impl BlockWalService {
         Ok(())
     }
 
-    async fn start_owner(&self) -> Result<Opened, WalError> {
+    async fn open_log(&self) -> Result<Opened, WalError> {
         let epoch = self.config.epoch;
-        self.join().await?;
 
         let earlier = self.require_header().await?;
         if earlier.epoch >= epoch {
@@ -114,7 +86,6 @@ impl BlockWalService {
             )));
         }
         let ring = Ring::fit(earlier.capacity, self.device.as_ref())?;
-        self.remove_registration(earlier.epoch).await?;
 
         let header = earlier.opened(epoch);
         self.store_header(header).await?;
@@ -123,7 +94,6 @@ impl BlockWalService {
             self.device.clone(),
             ring,
             header,
-            self.reservation_service.clone(),
             self.listener.clone(),
             self.config.clone(),
         )?;
@@ -131,58 +101,8 @@ impl BlockWalService {
         Ok(Opened {
             header,
             ring,
-            writer: Some(Arc::new(writer)),
+            writer: Arc::new(writer),
         })
-    }
-
-    async fn start_takeover(&self) -> Result<Opened, WalError> {
-        let epoch = self.config.epoch;
-
-        for _ in 0..TAKEOVER_ATTEMPTS {
-            let header = self.require_header().await?;
-            if header.epoch > epoch {
-                return Err(WalError::Refused(format!(
-                    "the log was opened at epoch {}, above the requested {epoch}",
-                    header.epoch
-                )));
-            }
-
-            self.remove_registration(header.epoch).await?;
-            if header.epoch != epoch {
-                self.remove_registration(epoch).await?;
-            }
-
-            let unchanged = self.load_header().await? == Some(header);
-            if unchanged {
-                let ring = Ring::fit(header.capacity, self.device.as_ref())?;
-
-                return Ok(Opened {
-                    header,
-                    ring,
-                    writer: None,
-                });
-            }
-        }
-
-        Err(WalError::Refused("the device header kept changing".into()))
-    }
-
-    async fn join(&self) -> Result<(), WalError> {
-        let BlockWalConfig { node_id, epoch, .. } = self.config;
-
-        self.reservation_service
-            .acquire(node_id, epoch, false)
-            .await
-    }
-
-    async fn remove_registration(&self, epoch: u64) -> Result<(), WalError> {
-        if epoch == 0 {
-            return Ok(());
-        }
-
-        self.reservation_service
-            .acquire(self.config.node_id, epoch, true)
-            .await
     }
 
     async fn require_header(&self) -> Result<DeviceHeader, WalError> {
@@ -238,10 +158,7 @@ impl BlockWalService {
             return index.between(start, end).collect();
         }
 
-        match &opened.writer {
-            Some(writer) => writer.bulks_between(start, end),
-            None => Vec::new(),
-        }
+        opened.writer.bulks_between(start, end)
     }
 
     fn opened(&self) -> Result<&Opened, WalError> {
@@ -256,10 +173,7 @@ impl BlockWalService {
 #[async_trait]
 impl WriteAheadLog for BlockWalService {
     async fn start(&self) -> Result<(), WalError> {
-        let opened = match self.config.open_mode {
-            OpenMode::ReadWrite => self.start_owner().await?,
-            OpenMode::Recovery => self.start_takeover().await?,
-        };
+        let opened = self.open_log().await?;
 
         self.opened
             .set(opened)
@@ -267,7 +181,7 @@ impl WriteAheadLog for BlockWalService {
     }
 
     async fn shutdown_gracefully(&self) {
-        let Some(writer) = self.opened.get().and_then(|opened| opened.writer.clone()) else {
+        let Some(writer) = self.opened.get().map(|opened| opened.writer.clone()) else {
             return;
         };
 
@@ -292,12 +206,7 @@ impl WriteAheadLog for BlockWalService {
     }
 
     fn submit(&self, record: StreamRecordBatch) -> Result<PendingAppend, WalError> {
-        match &self.opened()?.writer {
-            Some(writer) => writer.submit(record),
-            None => Err(WalError::Refused(
-                "a takeover never writes the device".into(),
-            )),
-        }
+        self.opened()?.writer.submit(record)
     }
 
     fn set_append_listener(&self, listener: AppendListener) {
@@ -343,22 +252,13 @@ impl WriteAheadLog for BlockWalService {
     }
 
     fn confirm_offset(&self) -> RecordOffset {
-        let Some(opened) = self.opened.get() else {
-            return RecordOffset {
+        match self.opened.get() {
+            Some(opened) => opened.writer.confirm_offset(),
+            None => RecordOffset {
                 epoch: self.config.epoch,
                 offset: 0,
                 size: 0,
-            };
-        };
-        if let Some(writer) = &opened.writer {
-            return writer.confirm_offset();
-        }
-
-        let end_offset = self.scanned().as_ref().and_then(BulkIndex::end_offset);
-        RecordOffset {
-            epoch: opened.header.epoch,
-            offset: end_offset.unwrap_or(opened.header.start_offset),
-            size: 0,
+            },
         }
     }
 
@@ -398,21 +298,14 @@ impl WriteAheadLog for BlockWalService {
     }
 
     async fn reset(&self) -> Result<(), WalError> {
-        let Some(writer) = &self.opened()?.writer else {
-            return Ok(());
-        };
-
-        writer.reset().await?;
+        self.opened()?.writer.reset().await?;
         *self.scanned() = None;
 
         Ok(())
     }
 
     async fn trim(&self, offset: RecordOffset) -> Result<(), WalError> {
-        match &self.opened()?.writer {
-            Some(writer) => writer.trim(offset.offset).await,
-            None => Ok(()),
-        }
+        self.opened()?.writer.trim(offset.offset).await
     }
 }
 
@@ -436,9 +329,6 @@ fn random_offset() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
-
     use futures::StreamExt;
 
     use crate::bulk::BULK_HEADER_SIZE_V1;
@@ -448,99 +338,39 @@ mod tests {
 
     use super::super::device::BLOCK_SIZE;
     use super::super::memory::{MemoryDevice, MemoryHost};
-    use super::super::reservation::reservation_key;
     use super::super::ring::RING_START;
     use super::*;
 
-    #[derive(Default)]
-    struct Recording {
-        calls: Mutex<Vec<(u32, u64, bool)>>,
-        failing: AtomicBool,
-    }
-
-    #[async_trait]
-    impl ReservationService for Recording {
-        async fn acquire(&self, node_id: u32, epoch: u64, failover: bool) -> Result<(), WalError> {
-            self.calls.lock().unwrap().push((node_id, epoch, failover));
-            if self.failing.load(Ordering::SeqCst) {
-                return Err(WalError::Fenced {
-                    node_id,
-                    our_epoch: epoch,
-                });
-            }
-            Ok(())
-        }
-
-        async fn verify(&self, _: u32, _: u64, _: bool) -> Result<bool, WalError> {
-            Ok(true)
-        }
-    }
-
-    struct Interfering {
-        device: Arc<MemoryDevice>,
-        next: DeviceHeader,
-        interfered: AtomicBool,
-        calls: Mutex<usize>,
-    }
-
-    #[async_trait]
-    impl ReservationService for Interfering {
-        async fn acquire(&self, _: u32, _: u64, _: bool) -> Result<(), WalError> {
-            *self.calls.lock().unwrap() += 1;
-            if !self.interfered.swap(true, Ordering::SeqCst) {
-                self.next.store(self.device.as_ref()).unwrap();
-            }
-            Ok(())
-        }
-
-        async fn verify(&self, _: u32, _: u64, _: bool) -> Result<bool, WalError> {
-            Ok(true)
-        }
-    }
-
-    fn config(epoch: u64, open_mode: OpenMode) -> BlockWalConfig {
+    fn config(epoch: u64) -> BlockWalConfig {
         BlockWalConfig {
             cluster_id: "cluster".into(),
             node_id: NODE,
             epoch,
-            open_mode,
             max_bytes_in_batch: 4 * BLOCK_SIZE,
             ..BlockWalConfig::defaults()
         }
     }
 
     fn service(device: &Arc<MemoryDevice>, config: BlockWalConfig) -> BlockWalService {
-        BlockWalService::new(device.clone(), Arc::new(NoopReservationService), config)
-    }
-
-    fn service_with(
-        device: &Arc<MemoryDevice>,
-        reservation_service: Arc<dyn ReservationService>,
-        config: BlockWalConfig,
-    ) -> BlockWalService {
-        BlockWalService::new(device.clone(), reservation_service, config)
+        BlockWalService::new(device.clone(), config)
     }
 
     fn other_node() -> BlockWalConfig {
         BlockWalConfig {
             node_id: NODE + 1,
-            ..config(2, OpenMode::ReadWrite)
+            ..config(2)
         }
     }
 
     fn other_cluster() -> BlockWalConfig {
         BlockWalConfig {
             cluster_id: "other".into(),
-            ..config(2, OpenMode::ReadWrite)
+            ..config(2)
         }
     }
 
     fn owner(device: &Arc<MemoryDevice>, epoch: u64) -> BlockWalService {
-        service(device, config(epoch, OpenMode::ReadWrite))
-    }
-
-    fn takeover(device: &Arc<MemoryDevice>, epoch: u64) -> BlockWalService {
-        service(device, config(epoch, OpenMode::Recovery))
+        service(device, config(epoch))
     }
 
     async fn format_and_reset(wal: &BlockWalService) -> Vec<u64> {
@@ -601,11 +431,9 @@ mod tests {
 
         let on_blank = owner(&blank, 1).start().await;
         let on_other = owner(&other, 1).start().await;
-        let taken = takeover(&blank, 1).start().await;
 
-        assert!(on_blank.is_err());
-        assert!(on_other.is_err());
-        assert!(matches!(taken, Err(WalError::Refused(_))));
+        assert!(matches!(on_blank, Err(WalError::Refused(_))));
+        assert!(matches!(on_other, Err(WalError::Refused(_))));
         assert_eq!(blank.writes() + other.writes(), 0);
     }
 
@@ -683,7 +511,7 @@ mod tests {
         let device = device(32);
         let small = BlockWalConfig {
             capacity: Some(RING_START + 8 * BLOCK_SIZE),
-            ..config(1, OpenMode::ReadWrite)
+            ..config(1)
         };
         service(&device, small).format().await.unwrap();
 
@@ -703,7 +531,7 @@ mod tests {
         let device = device(16);
         let large = BlockWalConfig {
             capacity: Some(RING_START + 17 * BLOCK_SIZE),
-            ..config(1, OpenMode::ReadWrite)
+            ..config(1)
         };
 
         assert!(service(&device, large).format().await.is_err());
@@ -740,8 +568,7 @@ mod tests {
         let wal = owner(&device, 2);
         wal.start().await.unwrap();
 
-        assert!(takeover(&device, 1).start().await.is_err());
-        assert!(takeover(&device, 2).start().await.is_ok());
+        assert_eq!(stored_header(device.as_ref()).epoch, 2);
         assert_eq!(base_offsets(&drain(&wal).await), [0, 1]);
     }
 
@@ -793,186 +620,6 @@ mod tests {
 
         assert!(matches!(wal.get(beyond).await, Err(WalError::Refused(_))));
         assert!(matches!(wal.get(between).await, Err(WalError::Refused(_))));
-    }
-
-    async fn taken_over(device: &Arc<MemoryDevice>) -> (BlockWalService, Vec<RecoverResult>) {
-        let wal = takeover(device, 1);
-        wal.start().await.unwrap();
-        let recovered = drain(&wal).await;
-
-        (wal, recovered)
-    }
-
-    #[tokio::test]
-    async fn a_takeover_recovers_the_owners_log_and_never_writes_the_device() {
-        let device = device(16);
-        write_records(&device, 1, 3).await;
-        let writes = device.writes();
-
-        let (wal, recovered) = taken_over(&device).await;
-        wal.reset().await.unwrap();
-        wal.trim(recovered[2].record_offset).await.unwrap();
-        wal.shutdown_gracefully().await;
-
-        assert_eq!(base_offsets(&recovered), [0, 1, 2]);
-        assert_eq!(device.writes(), writes);
-    }
-
-    #[tokio::test]
-    async fn a_takeover_refuses_appends() {
-        let device = device(16);
-        write_records(&device, 1, 3).await;
-        let (wal, _) = taken_over(&device).await;
-
-        let refused = wal.submit(record(1, 9, 100));
-
-        assert!(matches!(refused, Err(WalError::Refused(_))));
-    }
-
-    #[tokio::test]
-    async fn a_takeover_reads_a_record_by_its_offset() {
-        let device = device(16);
-        write_records(&device, 1, 3).await;
-        let (wal, recovered) = taken_over(&device).await;
-
-        let read = wal.get(recovered[1].record_offset).await.unwrap();
-
-        assert_eq!(read.encoded(), record(1, 1, 100).encoded());
-    }
-
-    #[tokio::test]
-    async fn a_takeover_reports_the_owners_epoch_and_the_end_of_the_log() {
-        let device = device(16);
-        write_records(&device, 1, 3).await;
-
-        let (wal, recovered) = taken_over(&device).await;
-
-        assert_eq!(wal.metadata().epoch, 1);
-        assert_eq!(
-            wal.confirm_offset().offset,
-            recovered[2].record_offset.offset - BULK_HEADER_SIZE_V1 as u64 + BLOCK_SIZE
-        );
-    }
-
-    #[tokio::test]
-    async fn a_takeover_can_be_repeated_and_the_owner_then_recovers_the_same_log() {
-        let device = device(16);
-        write_records(&device, 1, 3).await;
-
-        for _ in 0..2 {
-            let wal = takeover(&device, 1);
-            wal.start().await.unwrap();
-            assert_eq!(base_offsets(&drain(&wal).await), [0, 1, 2]);
-            wal.reset().await.unwrap();
-        }
-        let (wal, recovered) = reset_owner(&device, 2).await;
-        wal.shutdown_gracefully().await;
-        let (_, after) = reset_owner(&device, 3).await;
-
-        assert_eq!(recovered, [0, 1, 2]);
-        assert!(after.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_takeover_of_a_log_never_opened_finds_it_empty() {
-        let device = device(16);
-        owner(&device, 1).format().await.unwrap();
-        let reservation = Arc::new(Recording::default());
-
-        let wal = service_with(&device, reservation.clone(), config(1, OpenMode::Recovery));
-        wal.start().await.unwrap();
-
-        assert!(drain(&wal).await.is_empty());
-        assert_eq!(*reservation.calls.lock().unwrap(), [(NODE, 1, true)]);
-    }
-
-    #[tokio::test]
-    async fn a_takeover_refuses_a_log_opened_at_a_later_epoch() {
-        let device = device(16);
-        write_records(&device, 5, 1).await;
-
-        assert!(takeover(&device, 4).start().await.is_err());
-        assert!(takeover(&device, 5).start().await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn the_owner_joins_then_removes_the_earlier_epoch() {
-        let device = device(16);
-        let reservation = Arc::new(Recording::default());
-        let open = |epoch| {
-            service_with(
-                &device,
-                reservation.clone(),
-                config(epoch, OpenMode::ReadWrite),
-            )
-        };
-        owner(&device, 1).format().await.unwrap();
-
-        open(1).start().await.unwrap();
-        let first = std::mem::take(&mut *reservation.calls.lock().unwrap());
-        open(2).start().await.unwrap();
-        let second = reservation.calls.lock().unwrap().clone();
-
-        assert_eq!(first, [(NODE, 1, false)]);
-        assert_eq!(second, [(NODE, 2, false), (NODE, 1, true)]);
-    }
-
-    #[tokio::test]
-    async fn a_takeover_removes_the_header_epoch_and_the_requested_epoch() {
-        let device = device(16);
-        write_records(&device, 1, 1).await;
-        let reservation = Arc::new(Recording::default());
-        let take = |epoch| {
-            service_with(
-                &device,
-                reservation.clone(),
-                config(epoch, OpenMode::Recovery),
-            )
-        };
-
-        take(1).start().await.unwrap();
-        let same = std::mem::take(&mut *reservation.calls.lock().unwrap());
-        take(2).start().await.unwrap();
-        let later = reservation.calls.lock().unwrap().clone();
-
-        assert_eq!(same, [(NODE, 1, true)]);
-        assert_eq!(later, [(NODE, 1, true), (NODE, 2, true)]);
-    }
-
-    #[tokio::test]
-    async fn a_failed_reservation_fails_the_start_before_any_write() {
-        let device = device(16);
-        owner(&device, 1).format().await.unwrap();
-        let writes = device.writes();
-        let reservation = Arc::new(Recording::default());
-        reservation.failing.store(true, Ordering::SeqCst);
-
-        let started = service_with(&device, reservation, config(1, OpenMode::ReadWrite))
-            .start()
-            .await;
-
-        assert!(matches!(started, Err(WalError::Fenced { .. })));
-        assert_eq!(device.writes(), writes);
-    }
-
-    #[tokio::test]
-    async fn a_takeover_starts_again_when_the_header_changes_under_it() {
-        let device = device(16);
-        write_records(&device, 1, 2).await;
-        let current = stored_header(device.as_ref());
-        let reservation = Arc::new(Interfering {
-            device: device.clone(),
-            next: current.trimmed(current.start_offset, current.trim_offset),
-            interfered: AtomicBool::new(false),
-            calls: Mutex::new(0),
-        });
-
-        let wal = service_with(&device, reservation.clone(), config(1, OpenMode::Recovery));
-        wal.start().await.unwrap();
-
-        assert_eq!(*reservation.calls.lock().unwrap(), 2);
-        assert_eq!(wal.opened().unwrap().header, reservation.next);
-        assert_eq!(base_offsets(&drain(&wal).await), [0, 1]);
     }
 
     async fn opened_and_reset(device: &Arc<MemoryDevice>, epoch: u64) -> Result<(), WalError> {
@@ -1029,19 +676,15 @@ mod tests {
         }
     }
 
-    const SETTLE: Duration = Duration::from_secs(2);
-
     fn host_config(epoch: u64) -> BlockWalConfig {
         BlockWalConfig {
             path: PATH.into(),
-            settle_time: SETTLE,
-            verify_interval: Duration::ZERO,
-            ..config(epoch, OpenMode::ReadWrite)
+            ..config(epoch)
         }
     }
 
     async fn owner_with_records(host: &MemoryHost, epoch: u64, count: u64) -> BlockWalService {
-        let wal = BlockWalService::open_owner(host, host_config(epoch)).unwrap();
+        let wal = BlockWalService::open(host, host_config(epoch)).unwrap();
         format_and_reset(&wal).await;
         append_records(&wal, count).await;
 
@@ -1049,96 +692,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_peer_on_another_host_takes_the_log_over_and_the_owner_is_fenced() {
-        let device = device(16);
-        let (first, second) = (host(1, &device), host(2, &device));
-        let owner = owner_with_records(&first, 1, 3).await;
-        let writes = device.writes();
-
-        let handle = second.open_reservation(Path::new(PATH)).unwrap();
-        let peer = Arc::new(BlockReservationService::new(
-            handle, "cluster", 4, 1, SETTLE,
-        ));
-        peer.join().unwrap();
-        let takeover = BlockWalService::open_takeover(&second, host_config(1), peer).unwrap();
-        takeover.start().await.unwrap();
-        let taken = base_offsets(&drain(&takeover).await);
-        let fenced = owner.append(record(1, 3, 100)).await;
-
-        assert_eq!(taken, [0, 1, 2]);
-        assert!(matches!(fenced, Err(WalError::Fenced { .. })));
-        assert_eq!(device.writes(), writes);
-        assert_eq!(first.registration(Path::new(PATH)).unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn a_device_its_peers_already_reserved_is_formatted_by_joining_first() {
-        let device = device(16);
-        let (first, second) = (host(1, &device), host(2, &device));
-        let handle = second.open_reservation(Path::new(PATH)).unwrap();
-        BlockReservationService::new(handle, "cluster", 4, 1, SETTLE)
-            .join()
-            .unwrap();
-
-        let owner = BlockWalService::open_owner(&first, host_config(1)).unwrap();
-        owner.format().await.unwrap();
-        owner.start().await.unwrap();
-
-        assert_eq!(
-            first.registration(Path::new(PATH)).unwrap(),
-            Some(reservation_key("cluster", NODE, 1))
-        );
-        assert!(stored_header(device.as_ref()).epoch == 1);
-    }
-
-    #[tokio::test]
     async fn a_second_owner_on_the_host_is_refused_until_the_first_has_closed() {
         let device = device(16);
-        let first = host(1, &device);
+        let first = host(&device);
         let owner = owner_with_records(&first, 1, 1).await;
 
-        let beside = BlockWalService::open_owner(&first, host_config(2)).err();
-        let registered = first.registration(Path::new(PATH)).unwrap();
+        let beside = BlockWalService::open(&first, host_config(2)).err();
         owner.shutdown_gracefully().await;
         drop(owner);
-        let after = BlockWalService::open_owner(&first, host_config(2));
+        let after = BlockWalService::open(&first, host_config(2));
 
         assert_eq!(beside.unwrap().kind(), io::ErrorKind::ResourceBusy);
-        assert_eq!(registered, Some(reservation_key("cluster", NODE, 1)));
         assert!(after.is_ok());
     }
 
     #[tokio::test]
-    async fn an_owner_restarted_on_its_host_recovers_without_waiting_to_settle() {
+    async fn an_owner_restarted_on_its_host_recovers_its_log() {
         let device = device(16);
-        let first = host(1, &device);
+        let first = host(&device);
         let owner = owner_with_records(&first, 1, 2).await;
         owner.shutdown_gracefully().await;
         drop(owner);
 
-        let started = Instant::now();
-        let again = BlockWalService::open_owner(&first, host_config(2)).unwrap();
+        let again = BlockWalService::open(&first, host_config(2)).unwrap();
         again.start().await.unwrap();
-        let recovered = base_offsets(&drain(&again).await);
 
-        assert_eq!(recovered, [0, 1]);
-        assert!(started.elapsed() < SETTLE);
-        assert_eq!(
-            first.registration(Path::new(PATH)).unwrap(),
-            Some(reservation_key("cluster", NODE, 2))
-        );
+        assert_eq!(base_offsets(&drain(&again).await), [0, 1]);
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_log_on_a_device_path_is_owned_taken_over_and_owned_again() {
+    async fn a_log_on_a_device_path_is_owned_closed_and_owned_again() {
         use crate::testing::DeviceFile;
 
         use super::super::linux::LinuxHost;
 
         let file = DeviceFile::new("uri", 64);
         let file_config = |epoch| {
-            let uri = format!("0@block://{}?reservation=none", file.path().display());
+            let uri = format!("0@block://{}", file.path().display());
             BlockWalConfig {
                 cluster_id: "cluster".into(),
                 node_id: NODE,
@@ -1147,7 +738,7 @@ mod tests {
             }
         };
 
-        let owner = BlockWalService::open_owner(&LinuxHost, file_config(1)).unwrap();
+        let owner = BlockWalService::open(&LinuxHost, file_config(1)).unwrap();
         let unformatted = owner.start().await;
         owner.format().await.unwrap();
         owner.start().await.unwrap();
@@ -1155,30 +746,17 @@ mod tests {
         for base_offset in 0..5 {
             owner.append(record(1, base_offset, 500)).await.unwrap();
         }
-        let beside = BlockWalService::open_owner(&LinuxHost, file_config(2)).err();
+        let beside = BlockWalService::open(&LinuxHost, file_config(2)).err();
         owner.shutdown_gracefully().await;
         drop(owner);
 
-        let takeover = BlockWalService::open_takeover(
-            &LinuxHost,
-            file_config(1),
-            Arc::new(NoopReservationService),
-        )
-        .unwrap();
-        takeover.start().await.unwrap();
-        let taken = base_offsets(&drain(&takeover).await);
-        let refused = takeover.submit(record(1, 9, 500)).is_err();
-        drop(takeover);
-
-        let again = BlockWalService::open_owner(&LinuxHost, file_config(2)).unwrap();
+        let again = BlockWalService::open(&LinuxHost, file_config(2)).unwrap();
         again.start().await.unwrap();
-        let own = base_offsets(&drain(&again).await);
+        let recovered = base_offsets(&drain(&again).await);
         again.shutdown_gracefully().await;
 
         assert!(matches!(unformatted, Err(WalError::Refused(_))));
         assert_eq!(beside.unwrap().kind(), io::ErrorKind::ResourceBusy);
-        assert_eq!(taken, [0, 1, 2, 3, 4]);
-        assert!(refused);
-        assert_eq!(own, [0, 1, 2, 3, 4]);
+        assert_eq!(recovered, [0, 1, 2, 3, 4]);
     }
 }
