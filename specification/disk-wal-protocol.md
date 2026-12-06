@@ -136,11 +136,14 @@ log it read. After a reset the owner builds it from the bulks it writes.
 - A buffer is aligned to the block size and is not modified while its write is in flight.
 - When a bulk write completes, the append listener runs for each record in offset
   order, then the appends are acknowledged in that order.
+- The listener runs on the writer thread, inside the runtime the WAL was started from,
+  so it can spawn tasks.
 
 ### Failure
 
 Any device write error fences the WAL. Every pending and later append fails with
-`Fenced`. The WAL never retries a write.
+`Fenced`. The WAL never retries a write. A writer thread that dies, for instance because
+the listener panicked, fences the WAL the same way.
 
 ### Limits
 
@@ -370,3 +373,5 @@ a read at an offset that holds no record.
 - Format on a device with no header, with this node's header, and with another node's.
 - An owner restarted on its host recovers its log. A second open of a device its
   owner holds is refused.
+- A listener that spawns a task, in the contract suite. A listener that panics fences
+  the WAL.

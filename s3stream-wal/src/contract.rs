@@ -144,6 +144,24 @@ async fn offsets_follow_the_order_of_the_calls(backing: &dyn Backing) {
     assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
+async fn the_listener_can_spawn_tasks(backing: &dyn Backing) {
+    let wal = backing.open(1).await;
+    let (spawned, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+    wal.set_append_listener(Arc::new(move |record, _, _| {
+        let (spawned, base_offset) = (spawned.clone(), record.base_offset());
+        tokio::spawn(async move {
+            let _ = spawned.send(base_offset);
+        });
+    }));
+    wal.reset().await.unwrap();
+
+    appended(wal.as_ref(), 2).await;
+
+    let mut heard = vec![tasks.recv().await.unwrap(), tasks.recv().await.unwrap()];
+    heard.sort_unstable();
+    assert_eq!(heard, [0, 1]);
+}
+
 async fn the_listener_hears_every_record_in_offset_order(backing: &dyn Backing) {
     let wal = backing.open(1).await;
     let heard = Arc::new(Mutex::new(Vec::new()));
@@ -229,6 +247,11 @@ macro_rules! contract {
             #[tokio::test]
             async fn offsets_follow_the_order_of_the_calls() {
                 super::offsets_follow_the_order_of_the_calls(&$backing).await;
+            }
+
+            #[tokio::test]
+            async fn the_listener_can_spawn_tasks() {
+                super::the_listener_can_spawn_tasks(&$backing).await;
             }
 
             #[tokio::test]

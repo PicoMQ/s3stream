@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 
 use futures::FutureExt;
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use s3stream_codec::StreamRecordBatch;
@@ -30,6 +31,7 @@ struct Shared {
     ring: Ring,
     listener: Arc<RwLock<Option<AppendListener>>>,
     config: DiskWalConfig,
+    runtime: Option<Handle>,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -94,6 +96,16 @@ struct Waiters {
     completions: Vec<Completion>,
 }
 
+struct FenceOnPanic<'a>(&'a Shared);
+
+impl Drop for FenceOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.fence(Waiters::default());
+        }
+    }
+}
+
 impl DiskWalWriter {
     pub fn new(
         device: Arc<dyn Device>,
@@ -107,6 +119,7 @@ impl DiskWalWriter {
             ring,
             listener,
             config,
+            runtime: Handle::try_current().ok(),
             state: Mutex::new(State {
                 phase: Phase::Recovering,
                 header,
@@ -141,9 +154,10 @@ impl DiskWalWriter {
         self.shared.place(PendingRecord { record, size, ack })?;
         self.shared.wake.notify_all();
 
+        let fenced = self.shared.fenced_error();
         Ok(PendingAppend {
             durable: durable
-                .map(|result| result.unwrap_or(Err(WalError::Shutdown)))
+                .map(move |result| result.unwrap_or(Err(fenced)))
                 .boxed(),
         })
     }
@@ -208,7 +222,9 @@ impl DiskWalWriter {
         }
         self.shared.wake.notify_all();
 
-        completed.await.unwrap_or(Err(WalError::Shutdown))
+        completed
+            .await
+            .unwrap_or_else(|_| Err(self.shared.fenced_error()))
     }
 }
 
@@ -248,7 +264,7 @@ impl State {
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("writer state poisoned")
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn close(&self) {
@@ -330,6 +346,9 @@ impl Shared {
     }
 
     fn run(&self) {
+        let _runtime = self.runtime.as_ref().map(Handle::enter);
+        let _fence = FenceOnPanic(self);
+
         while let Some(write) = self.next_write() {
             match write {
                 Write::Bulk {
@@ -369,7 +388,10 @@ impl Shared {
             if state.phase == Phase::Closing {
                 return None;
             }
-            state = self.wake.wait(state).expect("writer state poisoned");
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -1045,6 +1067,25 @@ mod tests {
         );
         log.writer.close();
         assert!(open(reopened(&device), 2).recovered.is_empty());
+    }
+
+    #[test]
+    fn a_listener_that_panics_fences_the_wal() {
+        let log = open(device(16), 1);
+        let listener: AppendListener = Arc::new(|_, _, _| panic!("listener failed"));
+        *log.listener.write().unwrap() = Some(listener);
+
+        let failed = append(&log, record(1, 0, 100)).err().unwrap();
+
+        assert!(matches!(failed, WalError::Fenced { .. }));
+        assert!(matches!(
+            log.writer.submit(record(1, 1, 100)),
+            Err(WalError::Fenced { .. })
+        ));
+        assert!(matches!(
+            block_on(log.writer.trim(0)),
+            Err(WalError::Fenced { .. })
+        ));
     }
 
     #[test]

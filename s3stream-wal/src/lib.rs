@@ -79,7 +79,8 @@ pub struct RecoverResult {
 ///
 /// `ConfirmWAL#onAppend` run on the WAL's single callback thread in bulk-completion
 /// explicitly. Implementations call it from their ordered completion path *before*
-/// resolving the append future. Arguments: (record, record_offset, next_offset).
+/// resolving the append future, inside the Tokio runtime the WAL was started from, so
+/// the callback may spawn tasks. Arguments: (record, record_offset, next_offset).
 pub type AppendListener =
     std::sync::Arc<dyn Fn(&StreamRecordBatch, RecordOffset, RecordOffset) + Send + Sync>;
 
