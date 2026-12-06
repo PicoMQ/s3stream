@@ -3,14 +3,14 @@
 //! Specification: `specification/wal-protocol.md`.
 //!
 //! The WAL is a per-node, single-writer, epoch-fenced durability buffer. `object` keeps
-//! it as objects in a bucket, `block` keeps it on a raw block device
-//! (`specification/block-wal-protocol.md`), and `memory` is an in-process implementation
+//! it as objects in a bucket, `disk` keeps it on a disk private to the node
+//! (`specification/disk-wal-protocol.md`), and `memory` is an in-process implementation
 //! for tests and emulation.
 
-pub mod block;
 pub mod bulk;
 #[cfg(test)]
 mod contract;
+pub mod disk;
 pub mod error;
 pub mod factory;
 pub mod memory;

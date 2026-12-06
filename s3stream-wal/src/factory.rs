@@ -2,9 +2,9 @@
 //!
 //! Two separable concerns:
 //! - `WalFactory`: URI (`0@s3://bucket?...`) -> `WriteAheadLog` instance. This is how
-//!   both normal startup and failover construct an object WAL. A block WAL is not
-//!   built here: it is opened through `block::BlockWalService`, since a takeover
-//!   needs the peer's reservation service.
+//!   both normal startup and failover construct an object WAL. A disk WAL is not
+//!   built here: it is opened through `disk::DiskWalService` on the node that
+//!   owns the disk.
 //! - `WalHandle`: acquire/release *permission* to access a WAL on a given node.
 //!   The fencing step above the WAL itself. For the object WAL, `DefaultWalHandle`
 //!   delegates to the reservation object (acquire = PUT the reservation with the new

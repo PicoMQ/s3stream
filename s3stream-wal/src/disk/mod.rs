@@ -13,12 +13,12 @@ pub(crate) mod writer;
 
 use md5::{Digest, Md5};
 
-pub use config::{BlockWalConfig, PROTOCOL};
+pub use config::{DiskWalConfig, PROTOCOL};
 pub use device::{BLOCK_SIZE, Device};
 pub use host::{Host, current_host};
 pub use memory::{MemoryDevice, MemoryHost};
 pub use ring::RING_START;
-pub use service::BlockWalService;
+pub use service::DiskWalService;
 
 fn digest(text: &str) -> u64 {
     let digest = Md5::digest(text.as_bytes());

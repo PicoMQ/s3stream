@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use s3stream_object::MemoryObjectStorage;
 
-use crate::block::{BlockWalConfig, BlockWalService, MemoryDevice};
+use crate::disk::{DiskWalConfig, DiskWalService, MemoryDevice};
 use crate::memory::MemoryWriteAheadLog;
 use crate::object::{ObjectWalConfig, ObjectWalService};
 use crate::testing::{base_offsets, device, drain, record};
@@ -43,19 +43,19 @@ impl Backing for Object {
     }
 }
 
-struct Block(Arc<MemoryDevice>);
+struct Disk(Arc<MemoryDevice>);
 
 #[async_trait]
-impl Backing for Block {
+impl Backing for Disk {
     async fn open(&self, epoch: u64) -> Arc<dyn WriteAheadLog> {
-        let config = BlockWalConfig {
+        let config = DiskWalConfig {
             cluster_id: "contract".into(),
             node_id: 7,
             epoch,
-            ..BlockWalConfig::defaults()
+            ..DiskWalConfig::defaults()
         };
 
-        let wal = BlockWalService::new(self.0.clone(), config);
+        let wal = DiskWalService::new(self.0.clone(), config);
         wal.format().await.unwrap();
         wal.start().await.unwrap();
         Arc::new(wal)
@@ -70,8 +70,8 @@ fn object() -> Object {
     Object(Arc::new(MemoryObjectStorage::new(0)))
 }
 
-fn block() -> Block {
-    Block(device(256))
+fn disk() -> Disk {
+    Disk(device(256))
 }
 
 async fn ready(backing: &dyn Backing, epoch: u64) -> (Arc<dyn WriteAheadLog>, Vec<RecoverResult>) {
@@ -256,4 +256,4 @@ macro_rules! contract {
 
 contract!(memory_wal, memory());
 contract!(object_wal, object());
-contract!(block_wal, block());
+contract!(disk_wal, disk());

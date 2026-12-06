@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Write-ahead log trait with object and block device implementations for s3stream"
+description = "Write-ahead log trait with object and disk implementations for s3stream"
 repository.workspace = true
 
 [dependencies]

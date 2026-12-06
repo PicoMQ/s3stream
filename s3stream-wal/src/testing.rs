@@ -6,13 +6,13 @@ use futures::StreamExt;
 
 use s3stream_codec::StreamRecordBatch;
 
-use crate::block::device::{BLOCK_SIZE, Buffer, Device};
-use crate::block::header::DeviceHeader;
-use crate::block::index::BulkIndex;
-use crate::block::memory::{MemoryDevice, MemoryHost};
-use crate::block::recover::Scan;
-use crate::block::ring::{RING_START, Ring};
 use crate::bulk::BULK_HEADER_SIZE_V1;
+use crate::disk::device::{BLOCK_SIZE, Buffer, Device};
+use crate::disk::header::DeviceHeader;
+use crate::disk::index::BulkIndex;
+use crate::disk::memory::{MemoryDevice, MemoryHost};
+use crate::disk::recover::Scan;
+use crate::disk::ring::{RING_START, Ring};
 use crate::{RecoverResult, WriteAheadLog};
 
 pub const PATH: &str = "/dev/wal";
@@ -90,7 +90,7 @@ pub struct DeviceFile(std::path::PathBuf);
 impl DeviceFile {
     pub fn new(name: &str, blocks: u64) -> Self {
         let path =
-            std::env::temp_dir().join(format!("s3stream-block-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("s3stream-disk-{name}-{}", std::process::id()));
         std::fs::File::create(&path)
             .unwrap()
             .set_len(RING_START + blocks * BLOCK_SIZE)

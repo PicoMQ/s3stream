@@ -11,7 +11,7 @@ use s3stream_codec::StreamRecordBatch;
 use crate::bulk;
 use crate::{AppendListener, AppendResult, PendingAppend, RecordOffset, WalError};
 
-use super::config::BlockWalConfig;
+use super::config::DiskWalConfig;
 use super::device::{Buffer, Device};
 use super::header::DeviceHeader;
 use super::index::{BulkIndex, IndexedBulk};
@@ -20,7 +20,7 @@ use super::ring::{Ring, bulk_size, first_record_offset};
 type Ack = oneshot::Sender<Result<AppendResult, WalError>>;
 type Completion = oneshot::Sender<Result<(), WalError>>;
 
-pub struct BlockWalWriter {
+pub struct DiskWalWriter {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -29,7 +29,7 @@ struct Shared {
     device: Arc<dyn Device>,
     ring: Ring,
     listener: Arc<RwLock<Option<AppendListener>>>,
-    config: BlockWalConfig,
+    config: DiskWalConfig,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -94,13 +94,13 @@ struct Waiters {
     completions: Vec<Completion>,
 }
 
-impl BlockWalWriter {
+impl DiskWalWriter {
     pub fn new(
         device: Arc<dyn Device>,
         ring: Ring,
         header: DeviceHeader,
         listener: Arc<RwLock<Option<AppendListener>>>,
-        config: BlockWalConfig,
+        config: DiskWalConfig,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             device,
@@ -124,7 +124,7 @@ impl BlockWalWriter {
 
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
-            .name("block-wal-writer".into())
+            .name("disk-wal-writer".into())
             .spawn(move || worker.run())?;
 
         Ok(Self {
@@ -212,7 +212,7 @@ impl BlockWalWriter {
     }
 }
 
-impl Drop for BlockWalWriter {
+impl Drop for DiskWalWriter {
     fn drop(&mut self) {
         self.shared.close();
     }
@@ -556,7 +556,7 @@ mod tests {
 
     struct Log {
         device: Arc<dyn Device>,
-        writer: BlockWalWriter,
+        writer: DiskWalWriter,
         listener: Arc<RwLock<Option<AppendListener>>>,
         recovered: Vec<RecoverResult>,
     }
@@ -631,13 +631,13 @@ mod tests {
         }
     }
 
-    fn config(epoch: u64) -> BlockWalConfig {
-        BlockWalConfig {
+    fn config(epoch: u64) -> DiskWalConfig {
+        DiskWalConfig {
             node_id: NODE,
             epoch,
             max_bytes_in_batch: 4 * BLOCK_SIZE,
             max_unflushed_bytes: 1 << 20,
-            ..BlockWalConfig::defaults()
+            ..DiskWalConfig::defaults()
         }
     }
 
@@ -652,7 +652,7 @@ mod tests {
         Ok(header)
     }
 
-    fn open_with(device: Arc<dyn Device>, start: u64, config: BlockWalConfig) -> Log {
+    fn open_with(device: Arc<dyn Device>, start: u64, config: DiskWalConfig) -> Log {
         let header = open_header(device.as_ref(), config.epoch, start).unwrap();
         let (recovered, _) = scan(device.clone(), header).unwrap();
 
@@ -672,14 +672,14 @@ mod tests {
         device: Arc<dyn Device>,
         header: DeviceHeader,
         listener: Arc<RwLock<Option<AppendListener>>>,
-        config: BlockWalConfig,
-    ) -> io::Result<BlockWalWriter> {
+        config: DiskWalConfig,
+    ) -> io::Result<DiskWalWriter> {
         let ring = Ring::new(header.capacity).unwrap();
 
-        BlockWalWriter::new(device, ring, header, listener, config)
+        DiskWalWriter::new(device, ring, header, listener, config)
     }
 
-    fn unopened(device: Arc<dyn Device>, header: DeviceHeader, epoch: u64) -> BlockWalWriter {
+    fn unopened(device: Arc<dyn Device>, header: DeviceHeader, epoch: u64) -> DiskWalWriter {
         let listener = Arc::new(RwLock::new(None));
 
         started(device, header, listener, config(epoch)).unwrap()
@@ -795,7 +795,7 @@ mod tests {
         let log = open_with(
             device.clone(),
             START,
-            BlockWalConfig {
+            DiskWalConfig {
                 max_bytes_in_batch: 2 * BLOCK_SIZE,
                 ..config(1)
             },
@@ -932,7 +932,7 @@ mod tests {
         let log = open_with(
             device.clone(),
             START,
-            BlockWalConfig {
+            DiskWalConfig {
                 max_unflushed_bytes: 3 * frame,
                 ..config(1)
             },
@@ -1100,7 +1100,7 @@ mod tests {
         let log = open_with(
             device.clone(),
             START,
-            BlockWalConfig {
+            DiskWalConfig {
                 max_bytes_in_batch: 2 * BLOCK_SIZE,
                 ..config(1)
             },
@@ -1398,7 +1398,7 @@ mod tests {
     }
 
     impl Writes {
-        fn apply(&mut self, writer: &BlockWalWriter, model: &mut Model, op: Op) -> bool {
+        fn apply(&mut self, writer: &DiskWalWriter, model: &mut Model, op: Op) -> bool {
             match op {
                 Op::Burst(lengths) => self.burst(writer, model.records(lengths)),
                 Op::Trim(choice) => match self.acknowledged.len() {
@@ -1408,7 +1408,7 @@ mod tests {
             }
         }
 
-        fn burst(&mut self, writer: &BlockWalWriter, records: Vec<StreamRecordBatch>) -> bool {
+        fn burst(&mut self, writer: &DiskWalWriter, records: Vec<StreamRecordBatch>) -> bool {
             let mut pending = Vec::new();
             let mut full = false;
             for record in records {
@@ -1438,7 +1438,7 @@ mod tests {
             }
         }
 
-        fn trim(&mut self, writer: &BlockWalWriter, offset: u64) -> bool {
+        fn trim(&mut self, writer: &DiskWalWriter, offset: u64) -> bool {
             self.attempted_trim = self.attempted_trim.max(Some(offset));
             if block_on(writer.trim(offset)).is_err() {
                 return false;

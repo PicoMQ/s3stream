@@ -16,18 +16,18 @@ use crate::{
     WalMetadata, WriteAheadLog,
 };
 
-use super::config::BlockWalConfig;
+use super::config::DiskWalConfig;
 use super::device::{Device, floor_align};
 use super::header::{self, DeviceHeader};
 use super::host::Host;
 use super::index::{BulkIndex, IndexedBulk};
 use super::recover::Scan;
 use super::ring::Ring;
-use super::writer::BlockWalWriter;
+use super::writer::DiskWalWriter;
 
-pub struct BlockWalService {
+pub struct DiskWalService {
     device: Arc<dyn Device>,
-    config: BlockWalConfig,
+    config: DiskWalConfig,
     opened: OnceLock<Opened>,
     scanned: Arc<Mutex<Option<BulkIndex>>>,
     listener: Arc<RwLock<Option<AppendListener>>>,
@@ -36,11 +36,11 @@ pub struct BlockWalService {
 struct Opened {
     header: DeviceHeader,
     ring: Ring,
-    writer: Arc<BlockWalWriter>,
+    writer: Arc<DiskWalWriter>,
 }
 
-impl BlockWalService {
-    pub fn new(device: Arc<dyn Device>, config: BlockWalConfig) -> Self {
+impl DiskWalService {
+    pub fn new(device: Arc<dyn Device>, config: DiskWalConfig) -> Self {
         Self {
             device,
             config,
@@ -50,7 +50,7 @@ impl BlockWalService {
         }
     }
 
-    pub fn open(host: &dyn Host, config: BlockWalConfig) -> io::Result<Self> {
+    pub fn open(host: &dyn Host, config: DiskWalConfig) -> io::Result<Self> {
         let device = host.open_exclusive(Path::new(&config.path))?;
 
         Ok(Self::new(device, config))
@@ -90,7 +90,7 @@ impl BlockWalService {
         let header = earlier.opened(epoch);
         self.store_header(header).await?;
 
-        let writer = BlockWalWriter::new(
+        let writer = DiskWalWriter::new(
             self.device.clone(),
             ring,
             header,
@@ -171,7 +171,7 @@ impl BlockWalService {
 }
 
 #[async_trait]
-impl WriteAheadLog for BlockWalService {
+impl WriteAheadLog for DiskWalService {
     async fn start(&self) -> Result<(), WalError> {
         let opened = self.open_log().await?;
 
@@ -340,39 +340,39 @@ mod tests {
     use super::super::ring::RING_START;
     use super::*;
 
-    fn config(epoch: u64) -> BlockWalConfig {
-        BlockWalConfig {
+    fn config(epoch: u64) -> DiskWalConfig {
+        DiskWalConfig {
             cluster_id: "cluster".into(),
             node_id: NODE,
             epoch,
             max_bytes_in_batch: 4 * BLOCK_SIZE,
-            ..BlockWalConfig::defaults()
+            ..DiskWalConfig::defaults()
         }
     }
 
-    fn service(device: &Arc<MemoryDevice>, config: BlockWalConfig) -> BlockWalService {
-        BlockWalService::new(device.clone(), config)
+    fn service(device: &Arc<MemoryDevice>, config: DiskWalConfig) -> DiskWalService {
+        DiskWalService::new(device.clone(), config)
     }
 
-    fn other_node() -> BlockWalConfig {
-        BlockWalConfig {
+    fn other_node() -> DiskWalConfig {
+        DiskWalConfig {
             node_id: NODE + 1,
             ..config(2)
         }
     }
 
-    fn other_cluster() -> BlockWalConfig {
-        BlockWalConfig {
+    fn other_cluster() -> DiskWalConfig {
+        DiskWalConfig {
             cluster_id: "other".into(),
             ..config(2)
         }
     }
 
-    fn owner(device: &Arc<MemoryDevice>, epoch: u64) -> BlockWalService {
+    fn owner(device: &Arc<MemoryDevice>, epoch: u64) -> DiskWalService {
         service(device, config(epoch))
     }
 
-    async fn format_and_reset(wal: &BlockWalService) -> Vec<u64> {
+    async fn format_and_reset(wal: &DiskWalService) -> Vec<u64> {
         wal.format().await.unwrap();
         wal.start().await.unwrap();
         let recovered = base_offsets(&drain(wal).await);
@@ -381,13 +381,13 @@ mod tests {
         recovered
     }
 
-    async fn append_records(wal: &BlockWalService, count: u64) {
+    async fn append_records(wal: &DiskWalService, count: u64) {
         for base_offset in 0..count {
             wal.append(record(1, base_offset, 100)).await.unwrap();
         }
     }
 
-    async fn reset_owner(device: &Arc<MemoryDevice>, epoch: u64) -> (BlockWalService, Vec<u64>) {
+    async fn reset_owner(device: &Arc<MemoryDevice>, epoch: u64) -> (DiskWalService, Vec<u64>) {
         let wal = owner(device, epoch);
         let recovered = format_and_reset(&wal).await;
 
@@ -508,7 +508,7 @@ mod tests {
     #[tokio::test]
     async fn the_capacity_is_fixed_when_the_device_is_formatted() {
         let device = device(32);
-        let small = BlockWalConfig {
+        let small = DiskWalConfig {
             capacity: Some(RING_START + 8 * BLOCK_SIZE),
             ..config(1)
         };
@@ -528,7 +528,7 @@ mod tests {
     #[tokio::test]
     async fn a_capacity_beyond_the_device_is_refused() {
         let device = device(16);
-        let large = BlockWalConfig {
+        let large = DiskWalConfig {
             capacity: Some(RING_START + 17 * BLOCK_SIZE),
             ..config(1)
         };
@@ -675,15 +675,15 @@ mod tests {
         }
     }
 
-    fn host_config(epoch: u64) -> BlockWalConfig {
-        BlockWalConfig {
+    fn host_config(epoch: u64) -> DiskWalConfig {
+        DiskWalConfig {
             path: PATH.into(),
             ..config(epoch)
         }
     }
 
-    async fn owner_with_records(host: &MemoryHost, epoch: u64, count: u64) -> BlockWalService {
-        let wal = BlockWalService::open(host, host_config(epoch)).unwrap();
+    async fn owner_with_records(host: &MemoryHost, epoch: u64, count: u64) -> DiskWalService {
+        let wal = DiskWalService::open(host, host_config(epoch)).unwrap();
         format_and_reset(&wal).await;
         append_records(&wal, count).await;
 
@@ -696,10 +696,10 @@ mod tests {
         let first = host(&device);
         let owner = owner_with_records(&first, 1, 1).await;
 
-        let beside = BlockWalService::open(&first, host_config(2)).err();
+        let beside = DiskWalService::open(&first, host_config(2)).err();
         owner.shutdown_gracefully().await;
         drop(owner);
-        let after = BlockWalService::open(&first, host_config(2));
+        let after = DiskWalService::open(&first, host_config(2));
 
         assert_eq!(beside.unwrap().kind(), io::ErrorKind::ResourceBusy);
         assert!(after.is_ok());
@@ -713,7 +713,7 @@ mod tests {
         owner.shutdown_gracefully().await;
         drop(owner);
 
-        let again = BlockWalService::open(&first, host_config(2)).unwrap();
+        let again = DiskWalService::open(&first, host_config(2)).unwrap();
         again.start().await.unwrap();
 
         assert_eq!(base_offsets(&drain(&again).await), [0, 1]);
@@ -728,16 +728,16 @@ mod tests {
 
         let file = DeviceFile::new("uri", 64);
         let file_config = |epoch| {
-            let uri = format!("0@block://{}", file.path().display());
-            BlockWalConfig {
+            let uri = format!("0@disk://{}", file.path().display());
+            DiskWalConfig {
                 cluster_id: "cluster".into(),
                 node_id: NODE,
                 epoch,
-                ..BlockWalConfig::from_uri(&uri).unwrap()
+                ..DiskWalConfig::from_uri(&uri).unwrap()
             }
         };
 
-        let owner = BlockWalService::open(&LinuxHost, file_config(1)).unwrap();
+        let owner = DiskWalService::open(&LinuxHost, file_config(1)).unwrap();
         let unformatted = owner.start().await;
         owner.format().await.unwrap();
         owner.start().await.unwrap();
@@ -745,11 +745,11 @@ mod tests {
         for base_offset in 0..5 {
             owner.append(record(1, base_offset, 500)).await.unwrap();
         }
-        let beside = BlockWalService::open(&LinuxHost, file_config(2)).err();
+        let beside = DiskWalService::open(&LinuxHost, file_config(2)).err();
         owner.shutdown_gracefully().await;
         drop(owner);
 
-        let again = BlockWalService::open(&LinuxHost, file_config(2)).unwrap();
+        let again = DiskWalService::open(&LinuxHost, file_config(2)).unwrap();
         again.start().await.unwrap();
         let recovered = base_offsets(&drain(&again).await);
         again.shutdown_gracefully().await;

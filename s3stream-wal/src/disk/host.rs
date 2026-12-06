@@ -17,7 +17,7 @@ pub fn current_host() -> io::Result<Arc<dyn Host>> {
 pub fn current_host() -> io::Result<Arc<dyn Host>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "the block WAL needs Linux",
+        "the disk WAL needs Linux",
     ))
 }
 

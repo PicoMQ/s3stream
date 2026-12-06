@@ -1,10 +1,10 @@
-# Block WAL Protocol
+# Disk WAL Protocol
 
-The block WAL keeps the write-ahead log on a raw block device. It implements the
+The disk WAL keeps the write-ahead log on a raw block device. It implements the
 `WriteAheadLog` trait of `wal-protocol.md`. It exists for one reason: an append is
 durable after one device write, with no batch timer and no reservation read.
 
-The upstream Java project removed its block WAL from open source, so this format has no
+The upstream Java project removed its disk WAL from open source, so this format has no
 upstream to match. Records, record frames and bulk headers are byte-identical to the
 object WAL. Only the container is new.
 
@@ -342,7 +342,7 @@ offset check.
 
 ## Trait mapping
 
-| Trait member | Block WAL behaviour |
+| Trait member | Disk WAL behaviour |
 | --- | --- |
 | `start` | Runs [Opening](#opening) up to the header carrying the opening epoch, or the takeover steps up to the second header load |
 | `recover` | The [Recovery](#recovery) scan as a stream |
@@ -359,7 +359,7 @@ offset check.
 ## Configuration
 
 ```
-{id}@block://{device path}?{parameters}
+{id}@disk://{device path}?{parameters}
 ```
 
 | Parameter | Default | Meaning |
@@ -395,7 +395,7 @@ yields at least the acknowledged records that are not yet uploaded, in order. Af
 takeover the device is not emptied, so the owner's next recovery can also yield records
 the takeover already uploaded. The engine drops them.
 
-The block WAL adds these.
+The disk WAL adds these.
 
 1. Only the owner writes device bytes, after a format that wrote the first header.
 2. An offset is written at most once.
@@ -418,7 +418,7 @@ One synchronous direct write in flight, `m7i.large`:
 | 64 KiB | 0.73 ms | 0.86 ms |
 | 256 KiB | 1.14 ms | 1.27 ms |
 
-Appends through the block WAL, 1 KiB records unless noted, `m7g.large`:
+Appends through the disk WAL, 1 KiB records unless noted, `m7g.large`:
 
 | Producers | Appends per second | Median | p99 |
 | --- | --- | --- | --- |
@@ -489,19 +489,19 @@ Appends through the block WAL, 1 KiB records unless noted, `m7g.large`:
 | Path | Owns |
 | --- | --- |
 | `bulk.rs` | The bulk header, the record order inside a bulk, the size of a frame and of an encoded bulk, and encoding and decoding a whole bulk. The object WAL builds its bulks here, and its bytes do not change. Record frames stay in `s3stream-codec` |
-| `block/mod.rs` | The exported names, and the digest that names a cluster and a registration |
-| `block/device.rs` | The block size and alignment, the device trait, the reservation commands a device takes, and the block-aligned buffer |
-| `block/host.rs` | The host trait: open a device path exclusively, read only, or for reservation calls. The current host of the process |
-| `block/linux.rs` | The raw device, the reservation handle and the host on Linux. The only code that calls the operating system, and the only `unsafe` code |
-| `block/memory.rs` | The in-memory device, which can tear a write, fail reads and crash, and the in-memory host. Several in-memory hosts can attach one device, which then holds their registrations and refuses writes as a reserved device does |
-| `block/header.rs` | The device header: its two slots, creating, loading and storing it |
-| `block/ring.rs` | Offset to position, reads and writes at an offset across the device end, free space, the size of a bulk on the device, the offset of its first record, the start of the next lap |
-| `block/index.rs` | The bulk index |
-| `block/writer.rs` | Sealing and writing bulks, limits, acknowledging in order, and every header write after the log is opened |
-| `block/recover.rs` | The recovery scan, which yields the records and builds the bulk index |
-| `block/reservation.rs` | Join, verify, remove and the barrier, as a `ReservationService` |
-| `block/config.rs` | The configuration, its URI and the reservation mode |
-| `block/service.rs` | `WriteAheadLog` for a device: format, opening and takeover, and the constructors that open a device path on a host as owner or for a takeover |
+| `disk/mod.rs` | The exported names, and the digest that names a cluster and a registration |
+| `disk/device.rs` | The block size and alignment, the device trait, the reservation commands a device takes, and the block-aligned buffer |
+| `disk/host.rs` | The host trait: open a device path exclusively, read only, or for reservation calls. The current host of the process |
+| `disk/linux.rs` | The raw device, the reservation handle and the host on Linux. The only code that calls the operating system, and the only `unsafe` code |
+| `disk/memory.rs` | The in-memory device, which can tear a write, fail reads and crash, and the in-memory host. Several in-memory hosts can attach one device, which then holds their registrations and refuses writes as a reserved device does |
+| `disk/header.rs` | The device header: its two slots, creating, loading and storing it |
+| `disk/ring.rs` | Offset to position, reads and writes at an offset across the device end, free space, the size of a bulk on the device, the offset of its first record, the start of the next lap |
+| `disk/index.rs` | The bulk index |
+| `disk/writer.rs` | Sealing and writing bulks, limits, acknowledging in order, and every header write after the log is opened |
+| `disk/recover.rs` | The recovery scan, which yields the records and builds the bulk index |
+| `disk/reservation.rs` | Join, verify, remove and the barrier, as a `ReservationService` |
+| `disk/config.rs` | The configuration, its URI and the reservation mode |
+| `disk/service.rs` | `WriteAheadLog` for a device: format, opening and takeover, and the constructors that open a device path on a host as owner or for a takeover |
 
 A request the WAL will not serve fails with `Refused`: a device that is not formatted, a
 header that names another cluster or node, a capacity that does not fit the device, a
@@ -511,7 +511,7 @@ appends are in flight, a read at an offset that holds no record.
 ## Tests
 
 - One contract suite for the `WriteAheadLog` trait, in `contract.rs`, run against the
-  memory, object and block WALs.
+  memory, object and disk WALs.
 - An in-memory device that can tear a write, drop a write, fail a read, and keep bytes
   from an earlier lap or an earlier format, with a crash at every step. Recovery must
   return the acknowledged prefix.
