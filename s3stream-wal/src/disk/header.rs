@@ -1,9 +1,9 @@
 use std::io;
 
+use md5::{Digest, Md5};
 use s3stream_codec::wal_crc32;
 
 use super::device::{BLOCK_SIZE, Buffer, Device};
-use super::digest;
 
 const DEVICE_HEADER_MAGIC: u32 = 0x424C_4B57;
 const DEVICE_HEADER_VERSION: u32 = 1;
@@ -138,7 +138,11 @@ impl DeviceHeader {
 }
 
 pub fn cluster(cluster_id: &str) -> u64 {
-    digest(cluster_id)
+    let digest = Md5::digest(cluster_id.as_bytes());
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+
+    u64::from_be_bytes(first)
 }
 
 #[cfg(test)]
