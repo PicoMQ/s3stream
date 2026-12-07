@@ -54,9 +54,18 @@ impl DiskWalService {
         Ok(Self::new(device, config))
     }
 
+    pub async fn formatted(&self) -> Result<bool, WalError> {
+        let Some(header) = self.load_header().await? else {
+            return Ok(false);
+        };
+        self.check_identity(&header)?;
+
+        Ok(true)
+    }
+
     pub async fn format(&self) -> Result<(), WalError> {
-        if let Some(header) = self.load_header().await? {
-            return self.check_identity(&header);
+        if self.formatted().await? {
+            return Ok(());
         }
 
         let capacity = floor_align(self.config.capacity.unwrap_or(self.device.size()));
@@ -686,6 +695,33 @@ mod tests {
 
         assert_eq!(beside.unwrap().kind(), io::ErrorKind::ResourceBusy);
         assert!(after.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_device_is_formatted_once_it_holds_this_nodes_header() {
+        let device = device(16);
+        let wal = owner(&device, 1);
+        let before = wal.formatted().await.unwrap();
+
+        wal.format().await.unwrap();
+
+        assert!(!before);
+        assert!(wal.formatted().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_device_formatted_for_another_node_is_refused() {
+        let device = device(16);
+        owner(&device, 1).format().await.unwrap();
+        let other = DiskWalService::new(
+            device.clone(),
+            DiskWalConfig {
+                node_id: NODE + 1,
+                ..config(1)
+            },
+        );
+
+        assert!(matches!(other.formatted().await, Err(WalError::Refused(_))));
     }
 
     #[tokio::test]

@@ -67,7 +67,8 @@ Each slot is one block. Fields are big-endian. Bytes after the CRC are zero.
 
 ### Format
 
-Format is its own operation. Opening a log never formats a device.
+Format is its own operation. Opening a log never formats a device. Whether a device is
+formatted for this cluster and node can be asked without writing it.
 
 - Format writes both slots with `nodeEpoch` `0`, a random `startOffset` that is a
   multiple of 4096 below `2^62`, and `trimOffset` one below it.
