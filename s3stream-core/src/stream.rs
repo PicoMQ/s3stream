@@ -96,6 +96,7 @@ pub struct S3Stream {
     start_offset: AtomicU64,
     next_offset: AtomicU64,
     confirm_offset: AtomicU64,
+    confirm_changed: Notify,
     status: AtomicU32,
     storage: Arc<dyn Storage>,
     stream_manager: Arc<dyn StreamManager>,
@@ -125,6 +126,7 @@ impl S3Stream {
             start_offset: AtomicU64::new(start_offset),
             next_offset: AtomicU64::new(next_offset),
             confirm_offset: AtomicU64::new(next_offset),
+            confirm_changed: Notify::new(),
             status: AtomicU32::new(0),
             storage,
             stream_manager,
@@ -167,10 +169,12 @@ impl S3Stream {
 
     fn mark(&self, mask: u32) {
         self.status.fetch_or(mask, Ordering::AcqRel);
+        self.confirm_changed.notify_waiters();
     }
 
     fn update_confirm_offset(&self, new_offset: u64) {
         self.confirm_offset.fetch_max(new_offset, Ordering::AcqRel);
+        self.confirm_changed.notify_waiters();
     }
 
     fn update_snapshot_read_confirm_offset(&self, new_offset: u64) {
@@ -186,6 +190,7 @@ impl S3Stream {
             self.confirm_offset.load(Ordering::Acquire),
             Ordering::Release,
         );
+        self.confirm_changed.notify_waiters();
     }
 
     /// Admission + reservation + synchronous WAL submit: the shared prefix of
@@ -513,6 +518,31 @@ impl Stream for S3Stream {
 
     async fn close(&self) -> Result<(), StreamError> {
         self.close_with(false).await
+    }
+
+    async fn confirmed(&self, offset: u64) -> Result<(), StreamError> {
+        if offset > self.next_offset.load(Ordering::Acquire) {
+            return Err(StreamError::Unexpected(format!(
+                "offset {offset} is past the end of stream {}",
+                self.stream_id
+            )));
+        }
+
+        loop {
+            let changed = self.confirm_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+
+            if self.confirm_offset.load(Ordering::Acquire) >= offset {
+                return Ok(());
+            }
+            if self.status.load(Ordering::Acquire) & FENCED_MARK != 0 {
+                return Err(StreamError::Closed {
+                    stream_id: self.stream_id,
+                });
+            }
+            changed.await;
+        }
     }
 
     async fn destroy(&self) -> Result<(), StreamError> {
@@ -943,6 +973,56 @@ mod tests {
         assert_eq!(p2.durable().await.unwrap().base_offset, 1);
         assert_eq!(p3.durable().await.unwrap().base_offset, 3);
         assert_eq!(s.confirm_offset(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_waits_until_the_offset_is_durable() {
+        let storage = GatedStorage::new();
+        let s = Arc::new(S3Stream::new(
+            42,
+            3,
+            0,
+            0,
+            storage.clone(),
+            StubStreamManager::new(),
+            false,
+        ));
+        let pending = Arc::clone(&s)
+            .submit_append(AppendContext::default(), batch(2, b"a"))
+            .unwrap();
+        let waiting = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { s.confirmed(2).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = !waiting.is_finished();
+
+        storage.release();
+        pending.durable().await.unwrap();
+
+        assert!(waited);
+        assert!(waiting.await.unwrap().is_ok());
+        assert!(s.confirmed(2).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_fails_when_the_append_fails_or_was_never_made() {
+        let storage = StubStorage::new();
+        let s = stream(storage.clone(), StubStreamManager::new());
+        *storage.fail_append.lock().unwrap() = Some(StreamError::Fenced {
+            stream_id: 42,
+            epoch: 3,
+        });
+        let _ = s.append(AppendContext::default(), batch(1, b"a")).await;
+
+        let failed = s.confirmed(1).await.unwrap_err();
+        let never_made = s.confirmed(9).await.unwrap_err();
+
+        assert!(matches!(failed, StreamError::Closed { .. }), "{failed}");
+        assert!(
+            matches!(never_made, StreamError::Unexpected(_)),
+            "{never_made}"
+        );
     }
 
     /// Storage must see records in offset order even when appends are admitted
