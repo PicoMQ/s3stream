@@ -12,7 +12,7 @@ pub struct DiskWalConfig {
     pub node_id: u32,
     pub epoch: u64,
     pub capacity: Option<u64>,
-    pub max_bytes_in_batch: u64,
+    pub max_bulk_bytes: u64,
     pub max_unflushed_bytes: u64,
 }
 
@@ -25,7 +25,7 @@ impl DiskWalConfig {
             node_id: 0,
             epoch: 0,
             capacity: None,
-            max_bytes_in_batch: 256 * 1024,
+            max_bulk_bytes: 256 * 1024,
             max_unflushed_bytes: 256 * 1024 * 1024,
         }
     }
@@ -45,8 +45,8 @@ impl DiskWalConfig {
         config.path = parsed.path.clone();
         config.capacity = parsed.extension_number("capacity");
 
-        if let Some(bytes) = parsed.extension_number("maxBytesInBatch") {
-            config.max_bytes_in_batch = bytes;
+        if let Some(bytes) = parsed.extension_number("maxBulkBytes") {
+            config.max_bulk_bytes = bytes;
         }
         if let Some(bytes) = parsed.extension_number("maxUnflushedBytes") {
             config.max_unflushed_bytes = bytes;
@@ -72,31 +72,31 @@ mod tests {
                 ..DiskWalConfig::defaults()
             }
         );
-        assert_eq!(config.max_bytes_in_batch, 262_144);
+        assert_eq!(config.max_bulk_bytes, 262_144);
         assert_eq!(config.max_unflushed_bytes, 268_435_456);
     }
 
     #[test]
     fn parameters_replace_the_defaults() {
         let config = DiskWalConfig::from_uri(
-            "0@disk:///dev/wal?capacity=8589934592&maxBytesInBatch=131072\
+            "0@disk:///dev/wal?capacity=8589934592&maxBulkBytes=131072\
              &maxUnflushedBytes=1048576",
         )
         .unwrap();
 
         assert_eq!(config.path, "/dev/wal");
         assert_eq!(config.capacity, Some(8_589_934_592));
-        assert_eq!(config.max_bytes_in_batch, 131_072);
+        assert_eq!(config.max_bulk_bytes, 131_072);
         assert_eq!(config.max_unflushed_bytes, 1_048_576);
     }
 
     #[test]
     fn a_value_that_is_not_a_number_is_ignored() {
         let config =
-            DiskWalConfig::from_uri("0@disk:///dev/wal?capacity=8g&maxBytesInBatch=").unwrap();
+            DiskWalConfig::from_uri("0@disk:///dev/wal?capacity=8g&maxBulkBytes=").unwrap();
 
         assert_eq!(config.capacity, None);
-        assert_eq!(config.max_bytes_in_batch, 262_144);
+        assert_eq!(config.max_bulk_bytes, 262_144);
     }
 
     #[test]

@@ -27,6 +27,9 @@ pub enum WalError {
     #[error("WAL shut down")]
     Shutdown,
 
+    #[error("failed: {0}")]
+    Failed(String),
+
     #[error("unmarshal: {0}")]
     Unmarshal(#[from] s3stream_codec::CodecError),
 

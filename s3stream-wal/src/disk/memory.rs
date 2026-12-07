@@ -130,30 +130,6 @@ struct Process {
     exclusive: Mutex<HashSet<PathBuf>>,
 }
 
-struct Handle {
-    device: Arc<MemoryDevice>,
-    process: Arc<Process>,
-    opened_after: u64,
-}
-
-impl Handle {
-    fn check_open(&self) -> io::Result<()> {
-        if self.process.exits.load(Ordering::SeqCst) != self.opened_after {
-            return Err(io::Error::other(
-                "the process that opened the device has exited",
-            ));
-        }
-
-        Ok(())
-    }
-
-    fn read(&self, position: u64, buffer: &mut [u8]) -> io::Result<()> {
-        self.check_open()?;
-
-        self.device.read(position, buffer)
-    }
-}
-
 impl Process {
     fn exclusive(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
         self.exclusive.lock().expect("exclusive opens poisoned")
@@ -161,10 +137,6 @@ impl Process {
 }
 
 impl MemoryHost {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn attach(&self, path: impl Into<PathBuf>, device: Arc<MemoryDevice>) {
         self.attached
             .lock()
@@ -190,19 +162,11 @@ impl MemoryHost {
                 )
             })
     }
-
-    fn handle(&self, path: &Path) -> io::Result<Handle> {
-        Ok(Handle {
-            device: self.attached(path)?,
-            process: self.process.clone(),
-            opened_after: self.process.exits.load(Ordering::SeqCst),
-        })
-    }
 }
 
 impl Host for MemoryHost {
     fn open_exclusive(&self, path: &Path) -> io::Result<Arc<dyn Device>> {
-        let handle = self.handle(path)?;
+        let device = self.attached(path)?;
         let held = !self.process.exclusive().insert(path.to_owned());
         if held {
             return Err(io::Error::new(
@@ -212,37 +176,55 @@ impl Host for MemoryHost {
         }
 
         Ok(Arc::new(ExclusiveDevice {
-            handle,
+            device,
+            process: self.process.clone(),
+            opened_after: self.process.exits.load(Ordering::SeqCst),
             path: path.to_owned(),
         }))
     }
 }
 
 struct ExclusiveDevice {
-    handle: Handle,
+    device: Arc<MemoryDevice>,
+    process: Arc<Process>,
+    opened_after: u64,
     path: PathBuf,
+}
+
+impl ExclusiveDevice {
+    fn check_open(&self) -> io::Result<()> {
+        if self.process.exits.load(Ordering::SeqCst) != self.opened_after {
+            return Err(io::Error::other(
+                "the process that opened the device has exited",
+            ));
+        }
+
+        Ok(())
+    }
 }
 
 impl Device for ExclusiveDevice {
     fn size(&self) -> u64 {
-        self.handle.device.size()
+        self.device.size()
     }
 
     fn read(&self, position: u64, buffer: &mut [u8]) -> io::Result<()> {
-        self.handle.read(position, buffer)
+        self.check_open()?;
+
+        self.device.read(position, buffer)
     }
 
     fn write(&self, position: u64, buffer: &[u8]) -> io::Result<()> {
-        self.handle.check_open()?;
+        self.check_open()?;
 
-        self.handle.device.write(position, buffer)
+        self.device.write(position, buffer)
     }
 }
 
 impl Drop for ExclusiveDevice {
     fn drop(&mut self) {
-        if self.handle.check_open().is_ok() {
-            self.handle.process.exclusive().remove(&self.path);
+        if self.check_open().is_ok() {
+            self.process.exclusive().remove(&self.path);
         }
     }
 }
@@ -324,7 +306,7 @@ mod tests {
 
     #[test]
     fn a_path_with_no_device_attached_does_not_open() {
-        let host = MemoryHost::new();
+        let host = MemoryHost::default();
 
         let missing = host.open_exclusive(Path::new(PATH)).err().unwrap();
 
@@ -332,18 +314,16 @@ mod tests {
     }
 
     #[test]
-    fn a_device_opens_for_writing_once_per_host_until_it_is_closed() {
+    fn a_device_opens_once_until_it_is_closed() {
         let device = Arc::new(MemoryDevice::new(8 * BLOCK_SIZE));
-        let (first, second) = (host(&device), host(&device));
-        let held = first.open_exclusive(Path::new(PATH)).unwrap();
+        let host = host(&device);
+        let held = host.open_exclusive(Path::new(PATH)).unwrap();
 
-        let beside = first.open_exclusive(Path::new(PATH)).err().unwrap();
-        let elsewhere = second.open_exclusive(Path::new(PATH));
+        let beside = host.open_exclusive(Path::new(PATH)).err().unwrap();
         drop(held);
-        let after = first.open_exclusive(Path::new(PATH));
+        let after = host.open_exclusive(Path::new(PATH));
 
         assert_eq!(beside.kind(), io::ErrorKind::ResourceBusy);
-        assert!(elsewhere.is_ok());
         assert!(after.is_ok());
     }
 

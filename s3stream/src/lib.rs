@@ -56,8 +56,7 @@ pub use s3stream_object::{ObjectError, ObjectPath, gen_object_key};
 pub use s3stream_wal::disk;
 pub use s3stream_wal::object::{ObjectReservationService, ObjectWalConfig, ObjectWalService};
 pub use s3stream_wal::{
-    NoopReservationService, OpenMode, ReservationService, WalError,
-    WriteAheadLog as WriteAheadLogTrait,
+    OpenMode, ReservationService, WalError, WriteAheadLog as WriteAheadLogTrait,
 };
 
 /// A wired, started engine: storage pipeline + stream client + compaction.

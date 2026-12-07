@@ -3,7 +3,7 @@
 //! Specification: `specification/wal-protocol.md`.
 //!
 //! The WAL is a per-node, single-writer, epoch-fenced durability buffer. `object` keeps
-//! it as objects in a bucket, `disk` keeps it on a disk private to the node
+//! it as objects in a bucket, `disk` keeps it on a device private to the node
 //! (`specification/disk-wal-protocol.md`), and `memory` is an in-process implementation
 //! for tests and emulation.
 
@@ -117,8 +117,7 @@ pub trait ReservationService: Send + Sync {
     async fn verify(&self, node_id: u32, epoch: u64, failover: bool) -> Result<bool, WalError>;
 }
 
-/// A reservation service that reserves nothing, for a WAL with no other writer
-/// and for tests.
+/// No-op reservation service for tests.
 pub struct NoopReservationService;
 
 #[async_trait]

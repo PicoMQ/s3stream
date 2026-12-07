@@ -1249,10 +1249,10 @@ mod tests {
         h.storage.shutdown().await;
     }
 
-    struct FencedObjects(Arc<MemoryMetadataManager>);
+    struct FailingObjects(Arc<MemoryMetadataManager>);
 
     #[async_trait]
-    impl ObjectManager for FencedObjects {
+    impl ObjectManager for FailingObjects {
         async fn prepare_object(&self, count: usize, ttl_ms: u64) -> Result<u64, StreamError> {
             self.0.prepare_object(count, ttl_ms).await
         }
@@ -1261,7 +1261,7 @@ mod tests {
             &self,
             _request: crate::manager::CommitStreamSetObjectRequest,
         ) -> Result<crate::manager::CommitStreamSetObjectResponse, StreamError> {
-            Err(StreamError::Unexpected("node 1 is fenced".into()))
+            Err(StreamError::Unexpected("the commit failed".into()))
         }
 
         async fn compact_stream_object(
@@ -1307,10 +1307,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fenced_commit_refuses_later_appends() {
+    async fn a_failed_commit_refuses_later_appends() {
         let manager = MemoryMetadataManager::new();
-        let fenced = Arc::new(FencedObjects(manager.clone()));
-        let h = harness_with(S3StorageConfig::test_defaults(), manager, fenced);
+        let failing = Arc::new(FailingObjects(manager.clone()));
+        let h = harness_with(S3StorageConfig::test_defaults(), manager, failing);
         h.storage.startup().await.unwrap();
         let stream = open_stream(&h.manager).await;
         h.storage
@@ -1325,18 +1325,18 @@ mod tests {
             .await;
 
         assert!(upload.is_err());
-        assert!(late.unwrap_err().to_string().contains("node 1 is fenced"));
+        assert!(late.unwrap_err().to_string().contains("the commit failed"));
         h.storage.shutdown().await;
     }
 
     #[tokio::test]
-    async fn a_fenced_commit_fails_the_appends_waiting_for_cache_space() {
+    async fn a_failed_commit_fails_the_appends_waiting_for_cache_space() {
         let mut config = S3StorageConfig::test_defaults();
         config.wal_cache_size = 32 * 1024;
         config.wal_upload_threshold = 8 * 1024;
         let manager = MemoryMetadataManager::new();
-        let fenced = Arc::new(FencedObjects(manager.clone()));
-        let h = harness_with(config, manager, fenced);
+        let failing = Arc::new(FailingObjects(manager.clone()));
+        let h = harness_with(config, manager, failing);
         h.storage.startup().await.unwrap();
         let stream = open_stream(&h.manager).await;
 

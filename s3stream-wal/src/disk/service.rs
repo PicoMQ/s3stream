@@ -1,7 +1,7 @@
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,7 +20,7 @@ use super::config::DiskWalConfig;
 use super::device::{Device, floor_align};
 use super::header::{self, DeviceHeader};
 use super::host::Host;
-use super::index::{BulkIndex, IndexedBulk};
+use super::index::IndexedBulk;
 use super::recover::Scan;
 use super::ring::Ring;
 use super::writer::DiskWalWriter;
@@ -29,7 +29,6 @@ pub struct DiskWalService {
     device: Arc<dyn Device>,
     config: DiskWalConfig,
     opened: OnceLock<Opened>,
-    scanned: Arc<Mutex<Option<BulkIndex>>>,
     listener: Arc<RwLock<Option<AppendListener>>>,
 }
 
@@ -45,7 +44,6 @@ impl DiskWalService {
             device,
             config,
             opened: OnceLock::new(),
-            scanned: Arc::new(Mutex::new(None)),
             listener: Arc::new(RwLock::new(None)),
         }
     }
@@ -65,7 +63,7 @@ impl DiskWalService {
         Ring::fit(capacity, self.device.as_ref())?;
 
         let device = self.device.clone();
-        let cluster = header::cluster(&self.config.cluster_id);
+        let cluster = self.cluster();
         let node_id = self.config.node_id;
         blocking(move || {
             DeviceHeader::create(device.as_ref(), cluster, node_id, capacity, random_offset())
@@ -116,8 +114,7 @@ impl DiskWalService {
     }
 
     fn check_identity(&self, header: &DeviceHeader) -> Result<(), WalError> {
-        let cluster = header::cluster(&self.config.cluster_id);
-        if header.cluster != cluster || header.node_id != self.config.node_id {
+        if header.cluster != self.cluster() || header.node_id != self.config.node_id {
             return Err(WalError::Refused(format!(
                 "the log belongs to node {} or to another cluster, not to node {}",
                 header.node_id, self.config.node_id
@@ -125,6 +122,10 @@ impl DiskWalService {
         }
 
         Ok(())
+    }
+
+    fn cluster(&self) -> u64 {
+        header::cluster(&self.config.cluster_id)
     }
 
     async fn load_header(&self) -> Result<Option<DeviceHeader>, WalError> {
@@ -153,31 +154,21 @@ impl DiskWalService {
             .ok_or_else(|| WalError::Recovery(format!("the bulk at {} is damaged", indexed.offset)))
     }
 
-    fn bulks_between(&self, opened: &Opened, start: u64, end: u64) -> Vec<IndexedBulk> {
-        if let Some(index) = self.scanned().as_ref() {
-            return index.between(start, end).collect();
-        }
-
-        opened.writer.bulks_between(start, end)
-    }
-
     fn opened(&self) -> Result<&Opened, WalError> {
         self.opened.get().ok_or(WalError::NotInitialized)
-    }
-
-    fn scanned(&self) -> MutexGuard<'_, Option<BulkIndex>> {
-        self.scanned.lock().expect("scan result poisoned")
     }
 }
 
 #[async_trait]
 impl WriteAheadLog for DiskWalService {
     async fn start(&self) -> Result<(), WalError> {
+        let started = || WalError::Refused("the WAL was already started".into());
+        if self.opened.get().is_some() {
+            return Err(started());
+        }
         let opened = self.open_log().await?;
 
-        self.opened
-            .set(opened)
-            .map_err(|_| WalError::Refused("the WAL was already started".into()))
+        self.opened.set(opened).map_err(|_| started())
     }
 
     async fn shutdown_gracefully(&self) {
@@ -185,19 +176,13 @@ impl WriteAheadLog for DiskWalService {
             return;
         };
 
-        let _ = tokio::task::spawn_blocking(move || writer.close()).await;
+        let _ = tokio::task::spawn_blocking(move || writer.shutdown()).await;
     }
 
     fn metadata(&self) -> WalMetadata {
-        match self.opened.get() {
-            Some(opened) => WalMetadata {
-                node_id: opened.header.node_id,
-                epoch: opened.header.epoch,
-            },
-            None => WalMetadata {
-                node_id: self.config.node_id,
-                epoch: self.config.epoch,
-            },
+        WalMetadata {
+            node_id: self.config.node_id,
+            epoch: self.config.epoch,
         }
     }
 
@@ -216,8 +201,9 @@ impl WriteAheadLog for DiskWalService {
     async fn get(&self, offset: RecordOffset) -> Result<StreamRecordBatch, WalError> {
         let opened = self.opened()?;
         let missing = || WalError::Refused(format!("no record at offset {}", offset.offset));
-        let indexed = self
-            .bulks_between(opened, offset.offset, offset.offset + 1)
+        let indexed = opened
+            .writer
+            .bulks_between(offset.offset, offset.offset + 1)
             .into_iter()
             .next()
             .ok_or_else(missing)?;
@@ -239,7 +225,7 @@ impl WriteAheadLog for DiskWalService {
         let range = start.offset..end.offset;
 
         let mut found = Vec::new();
-        for indexed in self.bulks_between(opened, start.offset, end.offset) {
+        for indexed in opened.writer.bulks_between(start.offset, end.offset) {
             let records = self.read_bulk(opened, indexed).await?;
             let within = records
                 .into_iter()
@@ -268,7 +254,7 @@ impl WriteAheadLog for DiskWalService {
         };
 
         let mut scan = Scan::new(self.device.clone(), opened.ring, opened.header);
-        let scanned = self.scanned.clone();
+        let writer = opened.writer.clone();
         let (sender, receiver) = mpsc::channel(64);
         tokio::task::spawn_blocking(move || {
             for scanned in scan.by_ref() {
@@ -287,9 +273,7 @@ impl WriteAheadLog for DiskWalService {
                 }
             }
 
-            if let Ok(index) = scan.finish() {
-                *scanned.lock().expect("scan result poisoned") = Some(index);
-            }
+            writer.adopt(scan.into_index());
         });
 
         Box::pin(stream::unfold(receiver, |mut receiver| async move {
@@ -298,10 +282,7 @@ impl WriteAheadLog for DiskWalService {
     }
 
     async fn reset(&self) -> Result<(), WalError> {
-        self.opened()?.writer.reset().await?;
-        *self.scanned() = None;
-
-        Ok(())
+        self.opened()?.writer.reset().await
     }
 
     async fn trim(&self, offset: RecordOffset) -> Result<(), WalError> {
@@ -329,6 +310,8 @@ fn random_offset() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use futures::StreamExt;
 
     use crate::testing::{
@@ -345,7 +328,7 @@ mod tests {
             cluster_id: "cluster".into(),
             node_id: NODE,
             epoch,
-            max_bytes_in_batch: 4 * BLOCK_SIZE,
+            max_bulk_bytes: 4 * BLOCK_SIZE,
             ..DiskWalConfig::defaults()
         }
     }

@@ -35,7 +35,7 @@ pub fn reopened(device: &MemoryDevice) -> Arc<MemoryDevice> {
 }
 
 pub fn host(device: &Arc<MemoryDevice>) -> MemoryHost {
-    let host = MemoryHost::new();
+    let host = MemoryHost::default();
     host.attach(PATH, device.clone());
 
     host
@@ -76,7 +76,7 @@ pub fn scan(
         records.extend(bulk?);
     }
 
-    Ok((records, scan.finish()?))
+    Ok((records, scan.into_index()))
 }
 
 pub async fn drain(wal: &dyn WriteAheadLog) -> Vec<RecoverResult> {

@@ -1,6 +1,6 @@
 # Disk WAL Protocol
 
-The disk WAL keeps the write-ahead log on a disk that belongs to one node. It implements
+The disk WAL keeps the write-ahead log on a device that belongs to one node. It implements
 the `WriteAheadLog` trait of `wal-protocol.md`. It exists for one reason: an append is
 durable after one device write, with no batch timer.
 
@@ -47,12 +47,12 @@ Each slot is one block. Fields are big-endian. Bytes after the CRC are zero.
 
 | size | field | notes |
 | --- | --- | --- |
-| 4 | magic | `0x424C4B57` |
+| 4 | magic | `0x4457414C` |
 | 4 | version | `1` |
 | 8 | sequence | incremented on every header write |
 | 8 | cluster | first 8 bytes of `md5(clusterId)` |
 | 4 | nodeId | the owner |
-| 8 | nodeEpoch | the owner epoch that last opened the log for writing, `0` until the first open |
+| 8 | nodeEpoch | the owner epoch that last opened the log, `0` until the first open |
 | 8 | capacity | fixed at format |
 | 8 | startOffset | a bulk boundary. Recovery scans from here |
 | 8 | trimOffset | inclusive trim watermark |
@@ -115,14 +115,15 @@ A record's `RecordOffset.offset` is the offset of its frame.
 ### Bulk index
 
 The bulk index holds, in memory, the offset and size of every bulk from `startOffset` to
-the end of the log. Trim and reads by offset use it. A recovery scan builds it for the
-log it read. After a reset the owner builds it from the bulks it writes.
+the end of the log. Trim and reads by offset use it. The writer owns it. A recovery scan
+builds it for the log it read and hands it to the writer. After a reset the writer
+builds it from the bulks it writes.
 
 ## Write path
 
 - `submit` places the record in the active bulk before returning. That fixes which bulk
   holds the record and its order within its own stream.
-- A record that would grow the active bulk past `maxBytesInBatch` seals it first and
+- A record that would grow the active bulk past `maxBulkBytes` seals it first and
   starts a new one. A single record larger than that forms its own bulk.
 - When a bulk is sealed, its records are ordered by stream id and base offset and each
   is assigned its offset, exactly as the object WAL builds a bulk.
@@ -134,16 +135,16 @@ log it read. After a reset the owner builds it from the bulks it writes.
 - Writes are blocking calls on a dedicated thread. A process cannot exit while its
   write is in flight, so no write of a dead process can land later.
 - A buffer is aligned to the block size and is not modified while its write is in flight.
-- When a bulk write completes, the append listener runs for each record in offset
-  order, then the appends are acknowledged in that order.
+- When a bulk write completes, for each record in offset order the append listener
+  runs, then its append is acknowledged.
 - The listener runs on the writer thread, inside the runtime the WAL was started from,
-  so it can spawn tasks.
+  so it can spawn tasks. A WAL started outside a runtime gives its listener none.
 
 ### Failure
 
-Any device write error fences the WAL. Every pending and later append fails with
-`Fenced`. The WAL never retries a write. A writer thread that dies, for instance because
-the listener panicked, fences the WAL the same way.
+Any device write error fails the WAL. Every pending and later append, trim and reset
+fails with `Failed`. The WAL never retries a write. A writer thread that dies, for
+instance because the listener panicked, fails the WAL the same way.
 
 ### Limits
 
@@ -179,12 +180,13 @@ the listener panicked, fences the WAL the same way.
   its offsets lie below the new `startOffset`.
 - Every byte written before the reset now sits at a position whose expected offset is at
   least `R` higher, so its stored offset can never match.
-- The owner accepts appends only after its first reset.
+- A reset is refused while an append is not yet durable.
+- The owner accepts appends only after its first reset, and not while a later reset is
+  being written.
 
 ## Single writer
 
-The device is private to its owner. No other node opens it, so the WAL has no fencing
-of its own.
+The device is private to its owner. No other node opens it, so the WAL fences nobody.
 
 | Threat | What rules it out |
 | --- | --- |
@@ -242,10 +244,10 @@ offset check.
 | `reset`, `trim` | As above |
 | `submit` | The [write path](#write-path). Fails with `NotInitialized` before the first reset |
 | `AppendResult.next_offset` | The next frame's offset, or the end of the bulk for its last record |
-| `confirm_offset` | The end of the last bulk whose write completed |
-| `get`, `get_range` | Direct reads located through the bulk index, with the same frame checks as recovery |
+| `confirm_offset` | The end of the last bulk whose write completed, and `startOffset` until one has |
+| `get`, `get_range` | Direct reads located through the bulk index, with the frame checks of recovery |
 | `metadata` | The device header's `nodeId` and `nodeEpoch` |
-| `shutdown_gracefully` | Seals and writes the active bulk, waits for the in-flight write, then closes the device |
+| `shutdown_gracefully` | Seals and writes the active bulk and waits for the in-flight write. The device closes when the WAL is dropped |
 
 ## Configuration
 
@@ -256,7 +258,7 @@ offset check.
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `capacity` | the device size, rounded down to a block | Used only by format |
-| `maxBytesInBatch` | `262144` | Largest size of a bulk holding more than one record. Keep it at or below the largest write the device takes as one command |
+| `maxBulkBytes` | `262144` | Largest size of a bulk holding more than one record. Keep it at or below the largest write the device takes as one command |
 | `maxUnflushedBytes` | `268435456` | Cap on bytes submitted but not yet durable |
 
 ### Sizing the ring
@@ -273,7 +275,7 @@ appends wait for a forced upload.
 - A device whose logical block size divides 4096.
 - A device attached to one host at a time and used by one node.
 - For a regular file, a file system that supports direct I/O, and the file allocated
-  to its full size. A sparse file can run out of space on a later write, which fences
+  to its full size. A sparse file can run out of space on a later write, which fails
   the WAL.
 
 ## Invariants
@@ -302,7 +304,7 @@ One synchronous direct write in flight, io2 with 1,000 IOPS, `m7i.large`:
 | 64 KiB | 0.73 ms | 0.86 ms |
 | 256 KiB | 1.14 ms | 1.27 ms |
 
-One synchronous direct 4 KiB write in flight by volume type, `c7i.4xlarge`:
+One synchronous direct 4 KiB write in flight by device, `c7i.4xlarge`:
 
 | Device | Median |
 | --- | --- |
@@ -356,16 +358,17 @@ Appends through the disk WAL, io2 with 1,000 IOPS, 1 KiB records unless noted,
 | `disk/config.rs` | The configuration and its URI |
 | `disk/service.rs` | `WriteAheadLog` for a device: format, opening, and the constructor that opens a device path on a host |
 
-A request the WAL will not serve fails with `Refused`: a device that is not formatted, a
-header that names another cluster or node, an opening at an epoch that is not above the
-header's, a capacity that does not fit the device, a reset while appends are in flight,
-a read at an offset that holds no record.
+A request the WAL will not serve fails with `Refused`: a location of another protocol,
+a device that is not formatted, a header that names another cluster or node, an opening
+at an epoch that is not above the header's, a second start, a capacity that does not
+fit the device, a reset while appends are in flight, a read at an offset that holds no
+record. A bulk found damaged by a read fails with `Recovery`.
 
 ## Tests
 
 - One contract suite for the `WriteAheadLog` trait, in `contract.rs`, run against the
   memory, object and disk WALs.
-- An in-memory device that can tear a write, drop a write, fail a read, and keep bytes
+- An in-memory device that can tear a write, fail a read, and keep bytes
   from an earlier lap or an earlier format, with a crash at every step. Recovery must
   return the acknowledged prefix.
 - Trims delivered out of order, with a crash after each header write.
@@ -373,5 +376,5 @@ a read at an offset that holds no record.
 - Format on a device with no header, with this node's header, and with another node's.
 - An owner restarted on its host recovers its log. A second open of a device its
   owner holds is refused.
-- A listener that spawns a task, in the contract suite. A listener that panics fences
+- A listener that spawns a task, in the contract suite. A listener that panics fails
   the WAL.

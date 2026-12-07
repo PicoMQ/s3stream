@@ -5,7 +5,7 @@ use s3stream_codec::wal_crc32;
 
 use super::device::{BLOCK_SIZE, Buffer, Device};
 
-const DEVICE_HEADER_MAGIC: u32 = 0x424C_4B57;
+const DEVICE_HEADER_MAGIC: u32 = 0x4457_414C;
 const DEVICE_HEADER_VERSION: u32 = 1;
 const DEVICE_HEADER_SIZE: usize = 64;
 pub const SLOT_COUNT: u64 = 2;

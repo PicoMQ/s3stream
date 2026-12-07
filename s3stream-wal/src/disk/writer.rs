@@ -51,10 +51,10 @@ struct State {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Recovering,
+    Unreset,
     Open,
-    Fenced,
-    Closing,
+    Failed,
+    Shutdown,
 }
 
 #[derive(Default)]
@@ -96,12 +96,12 @@ struct Waiters {
     completions: Vec<Completion>,
 }
 
-struct FenceOnPanic<'a>(&'a Shared);
+struct FailOnPanic<'a>(&'a Shared);
 
-impl Drop for FenceOnPanic<'_> {
+impl Drop for FailOnPanic<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.fence(Waiters::default());
+            self.0.fail(Waiters::default());
         }
     }
 }
@@ -121,7 +121,7 @@ impl DiskWalWriter {
             config,
             runtime: Handle::try_current().ok(),
             state: Mutex::new(State {
-                phase: Phase::Recovering,
+                phase: Phase::Unreset,
                 header,
                 next_offset: header.start_offset,
                 confirm_offset: header.start_offset,
@@ -154,10 +154,9 @@ impl DiskWalWriter {
         self.shared.place(PendingRecord { record, size, ack })?;
         self.shared.wake.notify_all();
 
-        let fenced = self.shared.fenced_error();
         Ok(PendingAppend {
             durable: durable
-                .map(move |result| result.unwrap_or(Err(fenced)))
+                .map(|result| result.unwrap_or_else(|_| Err(failed())))
                 .boxed(),
         })
     }
@@ -175,13 +174,13 @@ impl DiskWalWriter {
 
     pub async fn reset(&self) -> Result<(), WalError> {
         self.request(|state, completion| {
-            let idle = state.active.records.is_empty() && state.sealed.is_empty();
-            if !idle || state.reset.is_some() {
+            if state.unflushed != 0 || state.reset.is_some() {
                 return Err(WalError::Refused(
                     "a reset needs a log with no append in flight".into(),
                 ));
             }
 
+            state.phase = Phase::Unreset;
             state.reset = Some(completion);
             Ok(())
         })
@@ -200,8 +199,15 @@ impl DiskWalWriter {
         self.shared.state().index.between(start, end).collect()
     }
 
-    pub fn close(&self) {
-        self.shared.close();
+    pub fn adopt(&self, scanned: BulkIndex) {
+        let mut state = self.shared.state();
+        if state.phase == Phase::Unreset && state.reset.is_none() {
+            state.index = scanned;
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.shared.shutdown();
 
         let thread = self.thread.lock().expect("writer thread poisoned").take();
         if let Some(thread) = thread {
@@ -222,15 +228,13 @@ impl DiskWalWriter {
         }
         self.shared.wake.notify_all();
 
-        completed
-            .await
-            .unwrap_or_else(|_| Err(self.shared.fenced_error()))
+        completed.await.unwrap_or_else(|_| Err(failed()))
     }
 }
 
 impl Drop for DiskWalWriter {
     fn drop(&mut self) {
-        self.shared.close();
+        self.shared.shutdown();
     }
 }
 
@@ -248,8 +252,8 @@ impl State {
         self.next_offset += size;
     }
 
-    fn fence(&mut self) -> Waiters {
-        self.phase = Phase::Fenced;
+    fn fail(&mut self) -> Waiters {
+        self.phase = Phase::Failed;
 
         let sealed = self.sealed.drain(..).flat_map(|sealed| sealed.records);
         let active = std::mem::take(&mut self.active).records;
@@ -267,28 +271,21 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn close(&self) {
+    fn shutdown(&self) {
         let mut state = self.state();
-        if state.phase != Phase::Fenced {
-            state.phase = Phase::Closing;
+        if state.phase != Phase::Failed {
+            state.phase = Phase::Shutdown;
         }
         drop(state);
 
         self.wake.notify_all();
     }
 
-    fn fenced_error(&self) -> WalError {
-        WalError::Fenced {
-            node_id: self.config.node_id,
-            our_epoch: self.config.epoch,
-        }
-    }
-
     fn check_phase(&self, phase: Phase) -> Result<(), WalError> {
         match phase {
-            Phase::Recovering | Phase::Open => Ok(()),
-            Phase::Fenced => Err(self.fenced_error()),
-            Phase::Closing => Err(WalError::Shutdown),
+            Phase::Unreset | Phase::Open => Ok(()),
+            Phase::Failed => Err(failed()),
+            Phase::Shutdown => Err(WalError::Shutdown),
         }
     }
 
@@ -313,7 +310,7 @@ impl Shared {
     fn place(&self, pending: PendingRecord) -> Result<(), WalError> {
         let mut state = self.state();
         self.check_phase(state.phase)?;
-        if state.phase == Phase::Recovering {
+        if state.phase == Phase::Unreset {
             return Err(WalError::NotInitialized);
         }
 
@@ -326,7 +323,7 @@ impl Shared {
         }
 
         let mut size = bulk_size(state.active.body_length + pending.size);
-        if !state.active.records.is_empty() && size > self.config.max_bytes_in_batch {
+        if !state.active.records.is_empty() && size > self.config.max_bulk_bytes {
             state.seal();
             size = bulk_size(pending.size);
         }
@@ -347,7 +344,7 @@ impl Shared {
 
     fn run(&self) {
         let _runtime = self.runtime.as_ref().map(Handle::enter);
-        let _fence = FenceOnPanic(self);
+        let _fail = FailOnPanic(self);
 
         while let Some(write) = self.next_write() {
             match write {
@@ -364,7 +361,7 @@ impl Shared {
     fn next_write(&self) -> Option<Write> {
         let mut state = self.state();
         loop {
-            if state.phase == Phase::Fenced {
+            if state.phase == Phase::Failed {
                 return None;
             }
 
@@ -385,7 +382,7 @@ impl Shared {
                 });
             }
 
-            if state.phase == Phase::Closing {
+            if state.phase == Phase::Shutdown {
                 return None;
             }
             state = self
@@ -427,7 +424,7 @@ impl Shared {
             .write(self.device.as_ref(), sealed.offset, &buffer);
         if written.is_err() {
             let acks = sealed.records.into_iter().map(|pending| pending.ack);
-            self.fence(Waiters {
+            self.fail(Waiters {
                 acks: acks.collect(),
                 completions: Vec::new(),
             });
@@ -498,7 +495,7 @@ impl Shared {
             Some(header) => self.store(header),
             None => Ok(()),
         };
-        self.complete_or_fence(trims.into_iter().map(|trim| trim.completion), written);
+        self.complete_or_fail(trims.into_iter().map(|trim| trim.completion), written);
     }
 
     fn write_reset(&self, completion: Completion) {
@@ -514,11 +511,11 @@ impl Shared {
             state.next_offset = header.start_offset;
             state.confirm_offset = header.start_offset;
             state.index = BulkIndex::default();
-            if state.phase == Phase::Recovering {
+            if state.phase == Phase::Unreset {
                 state.phase = Phase::Open;
             }
         }
-        self.complete_or_fence(std::iter::once(completion), written);
+        self.complete_or_fail(std::iter::once(completion), written);
     }
 
     fn store(&self, header: DeviceHeader) -> io::Result<()> {
@@ -528,13 +525,13 @@ impl Shared {
         Ok(())
     }
 
-    fn complete_or_fence(
+    fn complete_or_fail(
         &self,
         completions: impl Iterator<Item = Completion>,
         written: io::Result<()>,
     ) {
         if written.is_err() {
-            self.fence(Waiters {
+            self.fail(Waiters {
                 acks: Vec::new(),
                 completions: completions.collect(),
             });
@@ -546,16 +543,20 @@ impl Shared {
         }
     }
 
-    fn fence(&self, waiting: Waiters) {
-        let queued = self.state().fence();
+    fn fail(&self, waiting: Waiters) {
+        let queued = self.state().fail();
 
         for ack in waiting.acks.into_iter().chain(queued.acks) {
-            let _ = ack.send(Err(self.fenced_error()));
+            let _ = ack.send(Err(failed()));
         }
         for completion in waiting.completions.into_iter().chain(queued.completions) {
-            let _ = completion.send(Err(self.fenced_error()));
+            let _ = completion.send(Err(failed()));
         }
     }
+}
+
+fn failed() -> WalError {
+    WalError::Failed("a device write failed or the writer thread stopped".into())
 }
 
 #[cfg(test)]
@@ -657,7 +658,7 @@ mod tests {
         DiskWalConfig {
             node_id: NODE,
             epoch,
-            max_bytes_in_batch: 4 * BLOCK_SIZE,
+            max_bulk_bytes: 4 * BLOCK_SIZE,
             max_unflushed_bytes: 1 << 20,
             ..DiskWalConfig::defaults()
         }
@@ -736,7 +737,7 @@ mod tests {
         let results: Vec<_> = (0..3)
             .map(|base| append(&log, record(1, base, 100)).unwrap())
             .collect();
-        log.writer.close();
+        log.writer.shutdown();
 
         let again = open(reopened(&device), 2);
         assert_eq!(base_offsets(&again.recovered), [0, 1, 2]);
@@ -812,13 +813,47 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_is_refused_while_the_only_record_is_being_written() {
+        let device = HeldDevice::new(16);
+        let log = open(device.clone(), 1);
+
+        let (only, reset) = device.while_writing(
+            || log.writer.submit(record(1, 0, 100)).unwrap(),
+            || log.writer.reset().now_or_never(),
+        );
+
+        assert!(matches!(reset, Some(Err(WalError::Refused(_)))));
+        block_on(only.durable).unwrap();
+    }
+
+    #[test]
+    fn an_append_is_refused_while_a_reset_is_being_written() {
+        let device = HeldDevice::new(16);
+        let log = open(device.clone(), 1);
+
+        let (reset, during) = device.while_writing(
+            || {
+                let mut reset = Box::pin(log.writer.reset());
+                assert!((&mut reset).now_or_never().is_none());
+
+                reset
+            },
+            || log.writer.submit(record(1, 0, 100)).err(),
+        );
+
+        assert!(matches!(during, Some(WalError::NotInitialized)));
+        block_on(reset).unwrap();
+        assert!(log.writer.submit(record(1, 0, 100)).is_ok());
+    }
+
+    #[test]
     fn a_bulk_is_sealed_before_it_would_pass_the_limit() {
         let device = HeldDevice::new(32);
         let log = open_with(
             device.clone(),
             START,
             DiskWalConfig {
-                max_bytes_in_batch: 2 * BLOCK_SIZE,
+                max_bulk_bytes: 2 * BLOCK_SIZE,
                 ..config(1)
             },
         );
@@ -890,7 +925,7 @@ mod tests {
         let log = open_with(device.clone(), 6 * BLOCK_SIZE, config(1));
 
         let result = append(&log, record(1, 0, 10_000)).unwrap();
-        log.writer.close();
+        log.writer.shutdown();
 
         let ring = Ring::new(device.size()).unwrap();
         assert_eq!(
@@ -1017,7 +1052,7 @@ mod tests {
             results[3].record_offset.offset - BULK_HEADER
         );
         assert_eq!(ahead.trim_offset, results[2].record_offset.offset as i64);
-        log.writer.close();
+        log.writer.shutdown();
         let again = open(reopened(&device), 2);
         assert_eq!(base_offsets(&again.recovered), [3]);
     }
@@ -1045,7 +1080,7 @@ mod tests {
             stored_header(log.device.as_ref()).start_offset,
             second.record_offset.offset - BULK_HEADER
         );
-        log.writer.close();
+        log.writer.shutdown();
         let again = open(reopened(&device.inner), 2);
         assert_eq!(base_offsets(&again.recovered), [2]);
     }
@@ -1065,32 +1100,32 @@ mod tests {
             stored_header(log.device.as_ref()).start_offset,
             log.writer.confirm_offset().offset
         );
-        log.writer.close();
+        log.writer.shutdown();
         assert!(open(reopened(&device), 2).recovered.is_empty());
     }
 
     #[test]
-    fn a_listener_that_panics_fences_the_wal() {
+    fn a_listener_that_panics_fails_the_wal() {
         let log = open(device(16), 1);
         let listener: AppendListener = Arc::new(|_, _, _| panic!("listener failed"));
         *log.listener.write().unwrap() = Some(listener);
 
         let failed = append(&log, record(1, 0, 100)).err().unwrap();
-        log.writer.close();
+        log.writer.shutdown();
 
-        assert!(matches!(failed, WalError::Fenced { .. }));
+        assert!(matches!(failed, WalError::Failed(_)));
         assert!(matches!(
             log.writer.submit(record(1, 1, 100)),
-            Err(WalError::Fenced { .. })
+            Err(WalError::Failed(_))
         ));
         assert!(matches!(
             block_on(log.writer.trim(0)),
-            Err(WalError::Fenced { .. })
+            Err(WalError::Failed(_))
         ));
     }
 
     #[test]
-    fn a_write_error_fences_the_wal() {
+    fn a_write_error_fails_the_wal() {
         let device = device(16);
         let log = open(device.clone(), 1);
         append(&log, record(1, 0, 100)).unwrap();
@@ -1098,25 +1133,19 @@ mod tests {
 
         let failed = append(&log, record(1, 1, 100)).err().unwrap();
 
-        assert!(matches!(
-            failed,
-            WalError::Fenced {
-                node_id: NODE,
-                our_epoch: 1
-            }
-        ));
+        assert!(matches!(failed, WalError::Failed(_)));
         assert!(matches!(
             log.writer.submit(record(1, 2, 100)),
-            Err(WalError::Fenced { .. })
+            Err(WalError::Failed(_))
         ));
         assert!(matches!(
             block_on(log.writer.trim(0)),
-            Err(WalError::Fenced { .. })
+            Err(WalError::Failed(_))
         ));
     }
 
     #[test]
-    fn a_write_error_fences_the_appends_that_were_waiting_too() {
+    fn a_write_error_fails_the_appends_that_were_waiting_too() {
         let device = HeldDevice::new(16);
         let log = open(device.clone(), 1);
         device.inner.crash_at(device.inner.writes(), vec![]);
@@ -1126,13 +1155,10 @@ mod tests {
             || log.writer.submit(record(1, 1, 100)).unwrap(),
         );
 
-        assert!(matches!(
-            block_on(failed.durable),
-            Err(WalError::Fenced { .. })
-        ));
+        assert!(matches!(block_on(failed.durable), Err(WalError::Failed(_))));
         assert!(matches!(
             block_on(waiting.durable),
-            Err(WalError::Fenced { .. })
+            Err(WalError::Failed(_))
         ));
     }
 
@@ -1143,7 +1169,7 @@ mod tests {
             device.clone(),
             START,
             DiskWalConfig {
-                max_bytes_in_batch: 2 * BLOCK_SIZE,
+                max_bulk_bytes: 2 * BLOCK_SIZE,
                 ..config(1)
             },
         );
@@ -1164,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_header_write_fences_the_wal() {
+    fn a_failed_header_write_fails_the_wal() {
         let device = device(16);
         let log = open(device.clone(), 1);
         let result = append(&log, record(1, 0, 100)).unwrap();
@@ -1174,10 +1200,10 @@ mod tests {
             .err()
             .unwrap();
 
-        assert!(matches!(failed, WalError::Fenced { .. }));
+        assert!(matches!(failed, WalError::Failed(_)));
         assert!(matches!(
             log.writer.submit(record(1, 1, 100)),
-            Err(WalError::Fenced { .. })
+            Err(WalError::Failed(_))
         ));
     }
 
@@ -1216,12 +1242,12 @@ mod tests {
         let log = open(device.clone(), 1);
         append(&log, record(1, 0, 100)).unwrap();
         append(&log, record(1, 1, 100)).unwrap();
-        log.writer.close();
+        log.writer.shutdown();
 
         let device = reopened(&device);
         let second = open(device.clone(), 2);
         let recovered = base_offsets(&second.recovered);
-        second.writer.close();
+        second.writer.shutdown();
         let third = open(reopened(&device), 3);
 
         assert_eq!(recovered, [0, 1]);
@@ -1234,14 +1260,14 @@ mod tests {
         let ring = Ring::new(device.size()).unwrap();
         let log = open(device.clone(), 1);
         let early = append(&log, record(1, 0, 100)).unwrap();
-        log.writer.close();
+        log.writer.shutdown();
         let position = ring.position(early.record_offset.offset - BULK_HEADER) as usize;
         let stale = device.bytes()[position..position + BLOCK_SIZE as usize].to_vec();
 
         let second = reopened(&device);
         let log = open(second.clone(), 2);
         let fresh = append(&log, record(1, 1, 100)).unwrap();
-        log.writer.close();
+        log.writer.shutdown();
         let mut bytes = second.bytes();
         bytes[position..position + BLOCK_SIZE as usize].copy_from_slice(&stale);
 
@@ -1259,7 +1285,7 @@ mod tests {
         let device = device(16);
         let log = open(device.clone(), 1);
         append(&log, record(1, 0, 100)).unwrap();
-        log.writer.close();
+        log.writer.shutdown();
 
         let device = reopened(&device);
         let header = open_header(device.as_ref(), 2, START).unwrap();
@@ -1276,7 +1302,7 @@ mod tests {
         let ring = Ring::new(device.size()).unwrap();
         let log = open(device.clone(), 1);
         let left = append(&log, record(1, 0, 100)).unwrap();
-        log.writer.close();
+        log.writer.shutdown();
         let mut bytes = device.bytes();
         bytes[..RING_START as usize].fill(0);
         let left_at = left.record_offset.offset - BULK_HEADER;
@@ -1293,12 +1319,12 @@ mod tests {
     }
 
     #[test]
-    fn closing_writes_the_active_bulk() {
+    fn a_shutdown_writes_the_active_bulk() {
         let device = device(16);
         let log = open(device.clone(), 1);
 
         let pending = log.writer.submit(record(1, 0, 100)).unwrap();
-        log.writer.close();
+        log.writer.shutdown();
 
         block_on(pending.durable).unwrap();
         assert!(matches!(
@@ -1322,12 +1348,12 @@ mod tests {
             .map(|base| append(&log, record(1, base, 3000 * (base as usize % 3 + 1))).unwrap())
             .collect();
         block_on(log.writer.trim(results[1].record_offset.offset)).unwrap();
-        log.writer.close();
+        log.writer.shutdown();
         drop(log);
         drop(device);
 
         let again = open(Arc::new(RawDevice::open_exclusive(file.path()).unwrap()), 2);
-        again.writer.close();
+        again.writer.shutdown();
 
         assert_eq!(base_offsets(&again.recovered), [2, 3, 4, 5]);
     }
@@ -1517,7 +1543,7 @@ mod tests {
                 break;
             }
         }
-        writer.close();
+        writer.shutdown();
         model.written(writes);
 
         Ok(())

@@ -22,14 +22,7 @@ pub struct Scan {
     read_ahead: Bytes,
     read_ahead_offset: u64,
     index: BulkIndex,
-    phase: Phase,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Scanning,
-    Ended,
-    Failed,
+    ended: bool,
 }
 
 struct ScannedBulk {
@@ -49,19 +42,12 @@ impl Scan {
             read_ahead: Bytes::new(),
             read_ahead_offset: header.start_offset,
             index: BulkIndex::default(),
-            phase: Phase::Scanning,
+            ended: false,
         }
     }
 
-    pub fn finish(mut self) -> io::Result<BulkIndex> {
-        for records in self.by_ref() {
-            records?;
-        }
-        if self.phase == Phase::Failed {
-            return Err(io::Error::other("the scan stopped on a read error"));
-        }
-
-        Ok(self.index)
+    pub fn into_index(self) -> BulkIndex {
+        self.index
     }
 
     fn next_bulk(&mut self) -> io::Result<Option<ScannedBulk>> {
@@ -127,7 +113,7 @@ impl Iterator for Scan {
     type Item = io::Result<Vec<RecoverResult>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.phase != Phase::Scanning {
+        if self.ended {
             return None;
         }
 
@@ -139,11 +125,11 @@ impl Iterator for Scan {
                 Some(Ok(scanned.records))
             }
             Ok(None) => {
-                self.phase = Phase::Ended;
+                self.ended = true;
                 None
             }
             Err(error) => {
-                self.phase = Phase::Failed;
+                self.ended = true;
                 Some(Err(error))
             }
         }
@@ -452,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_error_fails_the_scan_and_never_ends_the_log() {
+    fn a_read_error_fails_the_scan() {
         let device = device(BLOCKS);
         write_bulk(&device, START, NODE, EPOCH, &[record(1, 0, 10)]);
         device.fail_reads(true);
@@ -462,6 +448,5 @@ mod tests {
 
         assert!(scan.next().unwrap().is_err());
         assert!(scan.next().is_none());
-        assert!(scan.finish().is_err());
     }
 }
