@@ -32,7 +32,7 @@ const READAHEAD_AVAILABLE_BYTES_THRESHOLD: i64 = 32 * 1024 * 1024;
 pub fn max_readahead_size() -> usize {
     static SIZE: OnceLock<usize> = OnceLock::new();
     *SIZE.get_or_init(|| {
-        std::env::var("PICO_MAX_READAHEAD_SIZE")
+        std::env::var("S3STREAM_MAX_READAHEAD_SIZE")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(32 * 1024 * 1024)

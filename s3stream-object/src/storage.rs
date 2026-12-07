@@ -361,7 +361,7 @@ impl MultipartWriter for AdapterMultipartWriter {
 #[async_trait]
 impl ObjectStorage for ObjectStoreAdapter {
     async fn readiness_check(&self) -> Result<(), ObjectError> {
-        let key = format!("__pico/readiness_check/{}", std::process::id());
+        let key = format!("__s3stream/readiness_check/{}", std::process::id());
         let path = object_store::path::Path::from(key.as_str());
         self.inner
             .put(&path, object_store::PutPayload::from_static(b"ok"))
