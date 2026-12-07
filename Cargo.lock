@@ -1822,6 +1822,7 @@ dependencies = [
  "libc",
  "md-5",
  "proptest",
+ "rustix",
  "s3stream-codec",
  "s3stream-object",
  "serde_json",

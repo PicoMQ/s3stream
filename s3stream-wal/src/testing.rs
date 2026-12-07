@@ -99,6 +99,14 @@ impl DeviceFile {
         Self(path)
     }
 
+    pub fn absent(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("s3stream-disk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        Self(path)
+    }
+
     pub fn path(&self) -> &std::path::Path {
         &self.0
     }

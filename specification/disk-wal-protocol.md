@@ -258,7 +258,7 @@ offset check.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `capacity` | the device size, rounded down to a block | Used only by format |
+| `capacity` | the device size, rounded down to a block | Used by format. When the path does not exist it is also the size of the file that is created |
 | `maxBulkBytes` | `262144` | Largest size of a bulk holding more than one record. Keep it at or below the largest write the device takes as one command |
 | `maxUnflushedBytes` | `268435456` | Cap on bytes submitted but not yet durable |
 
@@ -278,6 +278,10 @@ appends wait for a forced upload.
 - For a regular file, a file system that supports direct I/O, and the file allocated
   to its full size. A sparse file can run out of space on a later write, which fails
   the WAL.
+- A path that does not exist is created as a regular file when the location carries a
+  `capacity`. The file is allocated to that size before it appears under its name, so
+  a crash while it is created leaves no file. Without a `capacity` a missing path is
+  an error. An existing file or device is never replaced.
 
 ## Invariants
 

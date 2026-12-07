@@ -49,7 +49,15 @@ impl DiskWalService {
     }
 
     pub fn open(host: &dyn Host, config: DiskWalConfig) -> io::Result<Self> {
-        let device = host.open_exclusive(Path::new(&config.path))?;
+        let path = Path::new(&config.path);
+        let device = match host.open_exclusive(path) {
+            Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+                let capacity = config.capacity.ok_or_else(|| absent(path))?;
+                host.allocate(path, capacity)?;
+                host.open_exclusive(path)?
+            }
+            opened => opened?,
+        };
 
         Ok(Self::new(device, config))
     }
@@ -309,6 +317,16 @@ async fn blocking<T: Send + 'static>(
     Ok(done?)
 }
 
+fn absent(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{} does not exist. Give the location a capacity to create it as a file",
+            path.display()
+        ),
+    )
+}
+
 fn random_offset() -> u64 {
     let random = std::collections::hash_map::RandomState::new()
         .build_hasher()
@@ -515,6 +533,31 @@ mod tests {
             wal.submit(record(1, 8, 100)),
             Err(WalError::OverCapacity { cap_bytes, .. }) if cap_bytes == 8 * BLOCK_SIZE
         ));
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_allocated_at_the_capacity() {
+        let host = MemoryHost::default();
+        let sized = DiskWalConfig {
+            capacity: Some(RING_START + 16 * BLOCK_SIZE),
+            ..config(1)
+        };
+
+        let created = DiskWalService::open(&host, sized).unwrap();
+        created.format().await.unwrap();
+
+        assert_eq!(created.device.size(), RING_START + 16 * BLOCK_SIZE);
+        assert!(created.formatted().await.unwrap());
+    }
+
+    #[test]
+    fn a_missing_device_without_a_capacity_is_not_found() {
+        let host = MemoryHost::default();
+
+        let missing = DiskWalService::open(&host, config(1)).err().unwrap();
+
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(missing.to_string().contains("capacity"), "{missing}");
     }
 
     #[tokio::test]

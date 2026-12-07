@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::device::{Device, check_range, floor_align};
@@ -72,6 +72,33 @@ impl Host for LinuxHost {
     fn open_exclusive(&self, path: &Path) -> io::Result<Arc<dyn Device>> {
         Ok(Arc::new(RawDevice::open_exclusive(path)?))
     }
+
+    fn allocate(&self, path: &Path, size: u64) -> io::Result<()> {
+        let pending = pending(path);
+        let file = File::create(&pending)?;
+        let allocated = rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, size)
+            .map_err(io::Error::from)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| std::fs::hard_link(&pending, path));
+        std::fs::remove_file(&pending)?;
+        allocated?;
+
+        File::open(directory(path))?.sync_all()
+    }
+}
+
+fn pending(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".allocating");
+
+    PathBuf::from(name)
+}
+
+fn directory(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +153,33 @@ mod tests {
         let second = RawDevice::open_exclusive(file.path()).err().unwrap();
 
         assert_eq!(second.kind(), io::ErrorKind::ResourceBusy);
+    }
+
+    #[test]
+    fn a_file_is_allocated_to_its_full_size() {
+        use std::os::unix::fs::MetadataExt;
+
+        let file = DeviceFile::absent("allocated");
+        let size = 64 * BLOCK_SIZE;
+
+        LinuxHost.allocate(file.path(), size).unwrap();
+
+        let metadata = std::fs::metadata(file.path()).unwrap();
+        assert_eq!(metadata.len(), size);
+        assert!(metadata.blocks() * 512 >= size);
+        assert!(!pending(file.path()).exists());
+    }
+
+    #[test]
+    fn an_allocation_does_not_replace_a_file() {
+        let file = DeviceFile::new("kept", 16);
+        let before = std::fs::metadata(file.path()).unwrap().len();
+
+        let refused = LinuxHost.allocate(file.path(), BLOCK_SIZE).err().unwrap();
+
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::metadata(file.path()).unwrap().len(), before);
+        assert!(!pending(file.path()).exists());
     }
 
     #[test]

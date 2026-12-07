@@ -182,6 +182,16 @@ impl Host for MemoryHost {
             path: path.to_owned(),
         }))
     }
+
+    fn allocate(&self, path: &Path, size: u64) -> io::Result<()> {
+        let mut attached = self.attached.lock().expect("attachments poisoned");
+        if attached.contains_key(path) {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        attached.insert(path.to_owned(), Arc::new(MemoryDevice::new(size)));
+
+        Ok(())
+    }
 }
 
 struct ExclusiveDevice {

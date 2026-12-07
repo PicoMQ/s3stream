@@ -6,6 +6,8 @@ use super::device::Device;
 
 pub trait Host: Send + Sync {
     fn open_exclusive(&self, path: &Path) -> io::Result<Arc<dyn Device>>;
+
+    fn allocate(&self, path: &Path, size: u64) -> io::Result<()>;
 }
 
 #[cfg(target_os = "linux")]
