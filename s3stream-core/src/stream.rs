@@ -511,6 +511,10 @@ impl Stream for S3Stream {
         result
     }
 
+    async fn force_upload(&self) -> Result<(), StreamError> {
+        self.storage.force_upload(self.stream_id).await
+    }
+
     async fn close(&self) -> Result<(), StreamError> {
         self.close_with(false).await
     }
@@ -557,6 +561,7 @@ mod tests {
     struct StubStorage {
         records: Mutex<Vec<StreamRecordBatch>>,
         fail_append: Mutex<Option<StreamError>>,
+        forced: Mutex<Vec<u64>>,
     }
 
     impl StubStorage {
@@ -564,6 +569,7 @@ mod tests {
             Arc::new(Self {
                 records: Mutex::new(Vec::new()),
                 fail_append: Mutex::new(None),
+                forced: Mutex::new(Vec::new()),
             })
         }
     }
@@ -619,7 +625,9 @@ mod tests {
             })
         }
 
-        async fn force_upload(&self, _stream_id: u64) -> Result<(), StreamError> {
+        async fn force_upload(&self, stream_id: u64) -> Result<(), StreamError> {
+            self.forced.lock().unwrap().push(stream_id);
+
             Ok(())
         }
     }
@@ -705,6 +713,16 @@ mod tests {
 
     fn batch(count: u32, payload: &[u8]) -> RecordBatch {
         RecordBatch::new(count, 0, Bytes::copy_from_slice(payload))
+    }
+
+    #[tokio::test]
+    async fn a_forced_upload_is_asked_of_the_storage_for_this_stream() {
+        let storage = StubStorage::new();
+        let s = stream(storage.clone(), StubStreamManager::new());
+
+        s.force_upload().await.unwrap();
+
+        assert_eq!(*storage.forced.lock().unwrap(), [42]);
     }
 
     #[tokio::test]
