@@ -98,8 +98,6 @@ pub trait Stream: Send + Sync {
     /// Advance the stream start offset. Data below it becomes collectible.
     async fn trim(&self, new_start_offset: u64) -> Result<(), StreamError>;
 
-    async fn force_upload(&self) -> Result<(), StreamError>;
-
     /// Flush + close. Further appends fail.
     async fn close(&self) -> Result<(), StreamError>;
 
