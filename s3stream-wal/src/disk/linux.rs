@@ -1,8 +1,11 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
+
+use rustix::fs::{AtFlags, CWD, FallocateFlags, Mode, OFlags};
 
 use super::device::{Device, check_range, floor_align};
 use super::host::Host;
@@ -74,24 +77,41 @@ impl Host for LinuxHost {
     }
 
     fn allocate(&self, path: &Path, size: u64) -> io::Result<()> {
-        let pending = pending(path);
-        let file = File::create(&pending)?;
-        let allocated = rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, size)
-            .map_err(io::Error::from)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::hard_link(&pending, path));
-        std::fs::remove_file(&pending)?;
-        allocated?;
+        let directory = directory(path);
+        let file = step("creating a file in", directory, || {
+            let flags = OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC;
+            rustix::fs::open(directory, flags, Mode::RUSR | Mode::WUSR)
+        })?;
 
-        File::open(directory(path))?.sync_all()
+        step("allocating", path, || {
+            rustix::fs::fallocate(&file, FallocateFlags::empty(), 0, size)
+        })?;
+        step("syncing", path, || rustix::fs::fsync(&file))?;
+        let opened = format!("/proc/self/fd/{}", file.as_raw_fd());
+        step("naming", path, || {
+            rustix::fs::linkat(CWD, opened.as_str(), CWD, path, AtFlags::SYMLINK_FOLLOW)
+        })?;
+
+        let parent = step("opening", directory, || {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            rustix::fs::open(directory, flags, Mode::empty())
+        })?;
+        step("syncing", directory, || rustix::fs::fsync(&parent))
     }
 }
 
-fn pending(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".allocating");
-
-    PathBuf::from(name)
+fn step<T>(
+    action: &str,
+    path: &Path,
+    call: impl FnOnce() -> rustix::io::Result<T>,
+) -> io::Result<T> {
+    call().map_err(|errno| {
+        let error = io::Error::from(errno);
+        io::Error::new(
+            error.kind(),
+            format!("{action} {}: {error}", path.display()),
+        )
+    })
 }
 
 fn directory(path: &Path) -> &Path {
@@ -167,7 +187,41 @@ mod tests {
         let metadata = std::fs::metadata(file.path()).unwrap();
         assert_eq!(metadata.len(), size);
         assert!(metadata.blocks() * 512 >= size);
-        assert!(!pending(file.path()).exists());
+    }
+
+    #[test]
+    fn of_two_allocations_of_one_path_exactly_one_creates_it() {
+        let file = DeviceFile::absent("raced");
+        let size = 16 * BLOCK_SIZE;
+
+        let results: Vec<io::Result<()>> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| LinuxHost.allocate(file.path(), size)))
+                .collect();
+            racers
+                .into_iter()
+                .map(|racer| racer.join().unwrap())
+                .collect()
+        });
+
+        let created = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(created, 1, "{results:?}");
+        assert!(results.iter().any(|result| {
+            result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::AlreadyExists)
+        }));
+        assert_eq!(std::fs::metadata(file.path()).unwrap().len(), size);
+    }
+
+    #[test]
+    fn an_allocation_that_fails_names_its_path() {
+        let missing = std::env::temp_dir().join("s3stream-disk-no-such-directory/log");
+
+        let failed = LinuxHost.allocate(&missing, BLOCK_SIZE).err().unwrap();
+
+        assert_eq!(failed.kind(), io::ErrorKind::NotFound);
+        assert!(failed.to_string().contains("no-such-directory"), "{failed}");
     }
 
     #[test]
@@ -179,7 +233,6 @@ mod tests {
 
         assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::metadata(file.path()).unwrap().len(), before);
-        assert!(!pending(file.path()).exists());
     }
 
     #[test]

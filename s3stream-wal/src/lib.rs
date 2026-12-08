@@ -7,7 +7,7 @@
 //! (`specification/disk-wal-protocol.md`), and `memory` is an in-process implementation
 //! for tests and emulation.
 
-pub mod bulk;
+pub(crate) mod bulk;
 #[cfg(test)]
 mod contract;
 pub mod disk;

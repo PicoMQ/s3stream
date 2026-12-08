@@ -89,14 +89,13 @@ pub struct DeviceFile(std::path::PathBuf);
 #[cfg(target_os = "linux")]
 impl DeviceFile {
     pub fn new(name: &str, blocks: u64) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("s3stream-disk-{name}-{}", std::process::id()));
-        std::fs::File::create(&path)
+        let file = Self::absent(name);
+        std::fs::File::create(file.path())
             .unwrap()
             .set_len(RING_START + blocks * BLOCK_SIZE)
             .unwrap();
 
-        Self(path)
+        file
     }
 
     pub fn absent(name: &str) -> Self {
