@@ -1265,32 +1265,35 @@ mod tests {
         Commit,
     }
 
-    struct FailingObjects(Arc<MemoryMetadataManager>, Step);
+    struct FailingObjects {
+        manager: Arc<MemoryMetadataManager>,
+        failing: Step,
+    }
 
     #[async_trait]
     impl ObjectManager for FailingObjects {
         async fn prepare_object(&self, count: usize, ttl_ms: u64) -> Result<u64, StreamError> {
-            if self.1 == Step::Prepare {
+            if self.failing == Step::Prepare {
                 return Err(StreamError::Unexpected("the prepare failed".into()));
             }
-            self.0.prepare_object(count, ttl_ms).await
+            self.manager.prepare_object(count, ttl_ms).await
         }
 
         async fn commit_stream_set_object(
             &self,
             request: crate::manager::CommitStreamSetObjectRequest,
         ) -> Result<crate::manager::CommitStreamSetObjectResponse, StreamError> {
-            if self.1 == Step::Commit {
+            if self.failing == Step::Commit {
                 return Err(StreamError::Unexpected("the commit failed".into()));
             }
-            self.0.commit_stream_set_object(request).await
+            self.manager.commit_stream_set_object(request).await
         }
 
         async fn compact_stream_object(
             &self,
             request: crate::manager::CompactStreamObjectRequest,
         ) -> Result<(), StreamError> {
-            self.0.compact_stream_object(request).await
+            self.manager.compact_stream_object(request).await
         }
 
         async fn get_objects(
@@ -1300,7 +1303,7 @@ mod tests {
             end_offset: u64,
             limit: usize,
         ) -> Result<Vec<s3stream_object::S3ObjectMetadata>, StreamError> {
-            self.0
+            self.manager
                 .get_objects(stream_id, start_offset, end_offset, limit)
                 .await
         }
@@ -1308,7 +1311,7 @@ mod tests {
         async fn get_server_objects(
             &self,
         ) -> Result<Vec<s3stream_object::S3ObjectMetadata>, StreamError> {
-            self.0.get_server_objects().await
+            self.manager.get_server_objects().await
         }
 
         async fn get_stream_objects(
@@ -1318,20 +1321,23 @@ mod tests {
             end_offset: u64,
             limit: usize,
         ) -> Result<Vec<s3stream_object::S3ObjectMetadata>, StreamError> {
-            self.0
+            self.manager
                 .get_stream_objects(stream_id, start_offset, end_offset, limit)
                 .await
         }
 
         async fn is_object_exist(&self, object_id: u64) -> Result<bool, StreamError> {
-            self.0.is_object_exist(object_id).await
+            self.manager.is_object_exist(object_id).await
         }
     }
 
     #[tokio::test]
     async fn a_failed_commit_refuses_later_appends() {
         let manager = MemoryMetadataManager::new();
-        let failing = Arc::new(FailingObjects(manager.clone(), Step::Commit));
+        let failing = Arc::new(FailingObjects {
+            manager: manager.clone(),
+            failing: Step::Commit,
+        });
         let h = harness_with(S3StorageConfig::test_defaults(), manager, failing);
         h.storage.startup().await.unwrap();
         let stream = open_stream(&h.manager).await;
@@ -1354,7 +1360,10 @@ mod tests {
     #[tokio::test]
     async fn a_failed_prepare_refuses_later_appends() {
         let manager = MemoryMetadataManager::new();
-        let failing = Arc::new(FailingObjects(manager.clone(), Step::Prepare));
+        let failing = Arc::new(FailingObjects {
+            manager: manager.clone(),
+            failing: Step::Prepare,
+        });
         let h = harness_with(S3StorageConfig::test_defaults(), manager, failing);
         h.storage.startup().await.unwrap();
         let stream = open_stream(&h.manager).await;
@@ -1397,7 +1406,10 @@ mod tests {
         config.wal_cache_size = 32 * 1024;
         config.wal_upload_threshold = 8 * 1024;
         let manager = MemoryMetadataManager::new();
-        let failing = Arc::new(FailingObjects(manager.clone(), Step::Commit));
+        let failing = Arc::new(FailingObjects {
+            manager: manager.clone(),
+            failing: Step::Commit,
+        });
         let h = harness_with(config, manager, failing);
         h.storage.startup().await.unwrap();
         let stream = open_stream(&h.manager).await;
