@@ -464,7 +464,10 @@ impl Storage for S3Storage {
 
     async fn shutdown(&self) {
         let inner = &self.inner;
-        inner.shutdown.store(true, Ordering::Release);
+        {
+            let _backoff = inner.backoff.lock().expect("backoff poisoned");
+            inner.shutdown.store(true, Ordering::Release);
+        }
         inner.reject_backoff(SHUT_DOWN);
         inner.delay_trim_close().await;
         inner.wal.shutdown_gracefully().await;
@@ -568,23 +571,15 @@ impl StorageInner {
         }
         if !self.backoff.lock().expect("backoff poisoned").is_empty() {
             // Queue behind earlier waiting appends to keep stream order.
-            self.backoff
-                .lock()
-                .expect("backoff poisoned")
-                .push_back(request);
-            return true;
+            return self.park(request);
         }
         if !self.try_acquire_permit() {
-            self.backoff
-                .lock()
-                .expect("backoff poisoned")
-                .push_back(request);
             tracing::warn!(
                 size = self.log_cache.size(),
                 capacity = self.log_cache.capacity(),
                 "[BACKOFF] log cache full"
             );
-            return true;
+            return self.park(request);
         }
         // Place the record before returning, so callers that submitted in a
         // given order are in the log in that order. Deferring this into the
@@ -600,11 +595,7 @@ impl StorageInner {
                 // WAL-full backpressure. Requeue and force upload.
                 tracing::warn!("[BACKOFF] wal over capacity");
                 self.maybe_force_upload();
-                self.backoff
-                    .lock()
-                    .expect("backoff poisoned")
-                    .push_back(request);
-                true
+                self.park(request)
             }
             Err(e) => {
                 self.fail_request(request.ack, e);
@@ -625,35 +616,42 @@ impl StorageInner {
             return;
         }
         loop {
-            let record = {
-                let backoff = self.backoff.lock().expect("backoff poisoned");
-                match backoff.front() {
-                    Some(request) => request.record.clone(),
-                    None => return,
-                }
+            let mut backoff = self.backoff.lock().expect("backoff poisoned");
+            let Some(head) = backoff.front() else {
+                return;
             };
             if !self.try_acquire_permit() {
                 tracing::warn!("try drain backoff record fail, still backoff");
                 return;
             }
-            let outcome = self.wal.submit(record);
+            let outcome = self.wal.submit(head.record.clone());
             if matches!(outcome, Err(WalError::OverCapacity { .. })) {
+                drop(backoff);
                 tracing::warn!("try drain backoff record fail, still backoff");
                 self.maybe_force_upload();
                 return;
             }
-            let request = self
-                .backoff
-                .lock()
-                .expect("backoff poisoned")
-                .pop_front()
-                .expect("only the drain task removes backoff entries");
+            let request = backoff.pop_front().expect("the head was just submitted");
+            drop(backoff);
             match outcome {
                 Ok(pending) => self.spawn_durable_ack(pending, request.ack),
                 Err(WalError::OverCapacity { .. }) => unreachable!("handled above"),
                 Err(e) => self.fail_request(request.ack, e),
             }
         }
+    }
+
+    fn park(&self, request: WalWriteRequest) -> bool {
+        let mut backoff = self.backoff.lock().expect("backoff poisoned");
+        if self.shutdown.load(Ordering::Acquire) {
+            drop(backoff);
+            let _ = request
+                .ack
+                .send(Err(StreamError::Unexpected(SHUT_DOWN.into())));
+            return false;
+        }
+        backoff.push_back(request);
+        true
     }
 
     fn reject_backoff(&self, reason: &str) {
@@ -1001,6 +999,10 @@ async fn prepare_worker(
 ) {
     while let Some(context) = rx.recv().await {
         let Some(inner) = weak.upgrade() else { return };
+        if let Some(reason) = inner.poisoned.get() {
+            inner.fail_task(&context, reason.clone());
+            continue;
+        }
         let prepare_result = {
             let mut task = context.task.lock().await;
             task.prepare(&*inner.object_manager).await

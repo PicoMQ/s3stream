@@ -577,6 +577,11 @@ impl Stream for S3Stream {
     }
 
     async fn confirmed(&self, offset: u64) -> Result<(), StreamError> {
+        if self.snapshot_read {
+            return Err(StreamError::Unexpected(
+                "a snapshot read stream has no confirmed offset to wait for".into(),
+            ));
+        }
         let end = self.next_offset.load(Ordering::Acquire);
         if offset > end {
             return Err(StreamError::OffsetOutOfRange {
@@ -1173,6 +1178,24 @@ mod tests {
         assert_eq!(after_first, 2);
         assert_eq!(s.confirm_offset(), 6);
         assert!(s.confirmed(6).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_read_stream_refuses_to_wait_for_a_confirmed_offset() {
+        let storage = CompletedByTest::new();
+        let s = S3Stream::new(
+            42,
+            3,
+            0,
+            SNAPSHOT_FAKE_OFFSET,
+            storage,
+            StubStreamManager::new(),
+            true,
+        );
+
+        let refused = s.confirmed(0).await.unwrap_err();
+
+        assert!(matches!(refused, StreamError::Unexpected(_)), "{refused}");
     }
 
     #[tokio::test]
