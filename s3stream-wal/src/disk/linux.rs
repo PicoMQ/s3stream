@@ -29,10 +29,10 @@ impl RawDevice {
             lock(&file)?;
         }
 
-        Self::sized(file)
+        Self::from_file(file)
     }
 
-    fn sized(file: File) -> io::Result<Self> {
+    fn from_file(file: File) -> io::Result<Self> {
         let end = (&file).seek(SeekFrom::End(0))?;
         let size = floor_align(end);
 

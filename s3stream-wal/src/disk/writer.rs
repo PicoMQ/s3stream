@@ -51,7 +51,7 @@ struct State {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Phase {
-    Unreset,
+    AwaitingReset,
     Open,
     Failed(String),
     Shutdown,
@@ -77,7 +77,7 @@ struct SealedBulk {
 }
 
 struct Trim {
-    trim_offset: i64,
+    trim_offset: u64,
     completion: Completion,
 }
 
@@ -122,7 +122,7 @@ impl DiskWalWriter {
             config,
             runtime: Handle::try_current().ok(),
             state: Mutex::new(State {
-                phase: Phase::Unreset,
+                phase: Phase::AwaitingReset,
                 header,
                 next_offset: header.start_offset,
                 confirm_offset: header.start_offset,
@@ -157,7 +157,7 @@ impl DiskWalWriter {
 
         Ok(PendingAppend {
             durable: durable
-                .map(|result| result.unwrap_or_else(|_| Err(stopped())))
+                .map(|result| result.unwrap_or_else(|_| Err(writer_stopped())))
                 .boxed(),
         })
     }
@@ -165,7 +165,7 @@ impl DiskWalWriter {
     pub async fn trim(&self, offset: u64) -> Result<(), WalError> {
         self.request(|state, completion| {
             state.trims.push(Trim {
-                trim_offset: offset as i64,
+                trim_offset: offset,
                 completion,
             });
             Ok(())
@@ -181,7 +181,7 @@ impl DiskWalWriter {
                 ));
             }
 
-            state.phase = Phase::Unreset;
+            state.phase = Phase::AwaitingReset;
             state.reset = Some(completion);
             Ok(())
         })
@@ -206,7 +206,7 @@ impl DiskWalWriter {
 
     pub fn adopt(&self, scanned: BulkIndex) {
         let mut state = self.shared.state();
-        if state.phase == Phase::Unreset && state.reset.is_none() {
+        if state.phase == Phase::AwaitingReset && state.reset.is_none() {
             state.index = scanned;
         }
     }
@@ -233,7 +233,7 @@ impl DiskWalWriter {
         }
         self.shared.wake.notify_all();
 
-        completed.await.unwrap_or_else(|_| Err(stopped()))
+        completed.await.unwrap_or_else(|_| Err(writer_stopped()))
     }
 }
 
@@ -288,7 +288,7 @@ impl Shared {
 
     fn check_phase(&self, phase: &Phase) -> Result<(), WalError> {
         match phase {
-            Phase::Unreset | Phase::Open => Ok(()),
+            Phase::AwaitingReset | Phase::Open => Ok(()),
             Phase::Failed(cause) => Err(WalError::Failed(cause.clone())),
             Phase::Shutdown => Err(WalError::Shutdown),
         }
@@ -315,12 +315,12 @@ impl Shared {
     fn place(&self, pending: PendingRecord) -> Result<(), WalError> {
         let mut state = self.state();
         self.check_phase(&state.phase)?;
-        if state.phase == Phase::Unreset {
+        if state.phase == Phase::AwaitingReset {
             return Err(WalError::NotInitialized);
         }
 
         let limit = self.config.max_unflushed_bytes;
-        if state.unflushed + pending.size > limit {
+        if state.unflushed.saturating_add(pending.size) > limit {
             return Err(WalError::OverCapacity {
                 unconfirmed_bytes: state.unflushed,
                 cap_bytes: limit,
@@ -481,14 +481,16 @@ impl Shared {
     }
 
     fn write_trim(&self, trims: Vec<Trim>) {
-        let trim_offset = trims
-            .iter()
-            .map(|trim| trim.trim_offset)
-            .max()
-            .unwrap_or(-1);
+        let requested = trims.iter().map(|trim| trim.trim_offset).max();
 
-        let next = {
+        let next = requested.and_then(|requested| {
             let mut state = self.state();
+            let ceiling = state
+                .confirm_offset
+                .max(state.index.end_offset().unwrap_or(0));
+            let max_trim = i64::try_from(ceiling).unwrap_or(i64::MAX) - 1;
+            let trim_offset = i64::try_from(requested).unwrap_or(i64::MAX).min(max_trim);
+
             if trim_offset <= state.header.trim_offset {
                 None
             } else {
@@ -498,7 +500,7 @@ impl Shared {
                     .unwrap_or(state.header.start_offset);
                 Some(state.header.trimmed(start_offset, trim_offset))
             }
-        };
+        });
 
         let written = match next {
             Some(header) => self.store(header),
@@ -520,7 +522,7 @@ impl Shared {
             state.next_offset = header.start_offset;
             state.confirm_offset = header.start_offset;
             state.index = BulkIndex::default();
-            if state.phase == Phase::Unreset {
+            if state.phase == Phase::AwaitingReset {
                 state.phase = Phase::Open;
             }
         }
@@ -566,7 +568,7 @@ impl Shared {
     }
 }
 
-fn stopped() -> WalError {
+fn writer_stopped() -> WalError {
     WalError::Failed("the writer thread stopped".into())
 }
 
@@ -1113,6 +1115,21 @@ mod tests {
         );
         log.writer.shutdown();
         assert!(open(reopened(&device), 2).recovered.is_empty());
+    }
+
+    #[test]
+    fn a_trim_past_confirm_clamps_to_confirmed_records_and_preserves_later_appends() {
+        let device = device(16);
+        let log = open(device.clone(), 1);
+        append(&log, record(1, 0, 100)).unwrap();
+
+        block_on(log.writer.trim(u64::MAX)).unwrap();
+        let after = append(&log, record(1, 1, 100)).unwrap();
+        log.writer.shutdown();
+
+        let again = open(reopened(&device), 2);
+        assert_eq!(base_offsets(&again.recovered), [1]);
+        assert_eq!(again.recovered[0].record_offset, after.record_offset);
     }
 
     #[test]

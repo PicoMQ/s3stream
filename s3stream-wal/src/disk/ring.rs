@@ -42,6 +42,7 @@ impl Ring {
     }
 
     fn ranges(&self, offset: u64, length: u64) -> (Range<u64>, Option<Range<u64>>) {
+        debug_assert!(length <= self.size());
         let start = self.position(offset);
         let to_end = self.capacity - start;
         if length <= to_end {
@@ -52,8 +53,20 @@ impl Ring {
         (start..self.capacity, Some(wrapped))
     }
 
+    fn check_length(&self, length: u64) -> io::Result<()> {
+        if length > self.size() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{length} bytes exceed the ring size {}", self.size()),
+            ));
+        }
+
+        Ok(())
+    }
+
     pub fn read(&self, device: &dyn Device, offset: u64, length: u64) -> io::Result<Buffer> {
         let mut buffer = Buffer::zeroed(length);
+        self.check_length(buffer.len() as u64)?;
         let (first, second) = self.ranges(offset, buffer.len() as u64);
         let split = (first.end - first.start) as usize;
 
@@ -66,6 +79,7 @@ impl Ring {
     }
 
     pub fn write(&self, device: &dyn Device, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.check_length(bytes.len() as u64)?;
         let (first, second) = self.ranges(offset, bytes.len() as u64);
         let split = (first.end - first.start) as usize;
 

@@ -557,21 +557,25 @@ impl StorageInner {
     /// Admit a fresh append. Returns true when the request was parked in the
     /// backoff queue instead of reaching the WAL.
     fn append0(self: &Arc<Self>, request: WalWriteRequest) -> bool {
+        let mut backoff = self.backoff.lock().expect("backoff poisoned");
         if let Some(reason) = self.poisoned.get() {
+            drop(backoff);
             let _ = request
                 .ack
                 .send(Err(StreamError::Unexpected(reason.clone())));
             return false;
         }
         if self.shutdown.load(Ordering::Acquire) {
+            drop(backoff);
             let _ = request
                 .ack
                 .send(Err(StreamError::Unexpected(SHUT_DOWN.into())));
             return false;
         }
-        if !self.backoff.lock().expect("backoff poisoned").is_empty() {
+        if !backoff.is_empty() {
             // Queue behind earlier waiting appends to keep stream order.
-            return self.park(request);
+            backoff.push_back(request);
+            return true;
         }
         if !self.try_acquire_permit() {
             tracing::warn!(
@@ -579,7 +583,8 @@ impl StorageInner {
                 capacity = self.log_cache.capacity(),
                 "[BACKOFF] log cache full"
             );
-            return self.park(request);
+            backoff.push_back(request);
+            return true;
         }
         // Place the record before returning, so callers that submitted in a
         // given order are in the log in that order. Deferring this into the
@@ -588,16 +593,20 @@ impl StorageInner {
         // previous one for its stream.
         match self.wal.submit(request.record.clone()) {
             Ok(pending) => {
+                drop(backoff);
                 self.spawn_durable_ack(pending, request.ack);
                 false
             }
             Err(WalError::OverCapacity { .. }) => {
                 // WAL-full backpressure. Requeue and force upload.
+                backoff.push_back(request);
+                drop(backoff);
                 tracing::warn!("[BACKOFF] wal over capacity");
                 self.maybe_force_upload();
-                self.park(request)
+                true
             }
             Err(e) => {
+                drop(backoff);
                 self.fail_request(request.ack, e);
                 false
             }
@@ -611,12 +620,13 @@ impl StorageInner {
     /// the request on failed admission and let fresh appends overtake an
     /// empty-looking queue, leaving offset holes.
     fn try_drain_backoff_records(self: &Arc<Self>) {
-        if let Some(reason) = self.poisoned.get() {
-            self.reject_backoff(reason);
-            return;
-        }
         loop {
             let mut backoff = self.backoff.lock().expect("backoff poisoned");
+            if let Some(reason) = self.poisoned.get() {
+                drop(backoff);
+                self.reject_backoff(reason);
+                return;
+            }
             let Some(head) = backoff.front() else {
                 return;
             };
@@ -639,19 +649,6 @@ impl StorageInner {
                 Err(e) => self.fail_request(request.ack, e),
             }
         }
-    }
-
-    fn park(&self, request: WalWriteRequest) -> bool {
-        let mut backoff = self.backoff.lock().expect("backoff poisoned");
-        if self.shutdown.load(Ordering::Acquire) {
-            drop(backoff);
-            let _ = request
-                .ack
-                .send(Err(StreamError::Unexpected(SHUT_DOWN.into())));
-            return false;
-        }
-        backoff.push_back(request);
-        true
     }
 
     fn reject_backoff(&self, reason: &str) {
@@ -923,7 +920,11 @@ impl StorageInner {
 
     fn poison(&self, context: &Arc<TaskContext>, step: &str, reason: String) {
         tracing::error!(%reason, "[FATAL] {step} stream set object failed, poisoning the commit pipeline");
-        let _ = self.poisoned.set(reason.clone());
+        {
+            let _backoff = self.backoff.lock().expect("backoff poisoned");
+            let _ = self.poisoned.set(reason.clone());
+        }
+        self.reject_backoff(&reason);
         self.fail_task(context, reason);
     }
 

@@ -309,8 +309,9 @@ impl ObjectStoreAdapter {
 
 fn fsync_enabled(uri: &IdUri) -> Result<bool, ObjectError> {
     match uri.extension_str("fsync") {
-        None | Some("true") => Ok(true),
-        Some("false") => Ok(false),
+        None => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
         Some(other) => Err(ObjectError::InvalidFormat {
             reason: format!("fsync must be true or false, not {other}"),
         }),
@@ -636,7 +637,9 @@ mod tests {
 
         assert!(fsync("1@file:///tmp/bucket").unwrap());
         assert!(fsync("1@file:///tmp/bucket?fsync=true").unwrap());
+        assert!(fsync("1@file:///tmp/bucket?fsync=TRUE").unwrap());
         assert!(!fsync("1@file:///tmp/bucket?fsync=false").unwrap());
+        assert!(!fsync("1@file:///tmp/bucket?fsync=FALSE").unwrap());
         assert!(fsync("1@file:///tmp/bucket?fsync=no").is_err());
         assert!(ObjectStoreAdapter::from_bucket_uri("1@file:///tmp?fsync=no").is_err());
     }
