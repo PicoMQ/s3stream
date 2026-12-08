@@ -29,7 +29,7 @@ use crate::manager::{
 use crate::storage::Storage;
 
 const CLOSED_MARK: u32 = 1;
-const DESTROY_MARK: u32 = 1 << 2;
+const DESTROY_MARK: u32 = 1 << 1;
 
 const NOT_FAILED: u64 = u64::MAX;
 
