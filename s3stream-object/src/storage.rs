@@ -224,11 +224,22 @@ impl IdUri {
             .map(|(_, v)| v.as_str())
     }
 
-    pub fn extension_number<T: std::str::FromStr>(&self, key: &str) -> Option<T> {
-        let value = self.extension_str(key)?;
+    pub fn extension_number<T: std::str::FromStr>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, ObjectError> {
+        let Some(value) = self.extension_str(key) else {
+            return Ok(None);
+        };
         let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
 
-        digits.then(|| value.parse().ok()).flatten()
+        digits
+            .then(|| value.parse().ok())
+            .flatten()
+            .map(Some)
+            .ok_or_else(|| ObjectError::InvalidFormat {
+                reason: format!("IdURI parameter {key} is not a whole number: {value:?}"),
+            })
     }
 
     pub fn extension_bool(&self, key: &str, default: bool) -> bool {
@@ -612,11 +623,11 @@ mod tests {
     fn a_numeric_parameter_parses_only_from_digits() {
         let uri = IdUri::parse("1@file:///tmp/bucket?size=4096&unit=8g&empty=&sign=-1").unwrap();
 
-        assert_eq!(uri.extension_number::<u64>("size"), Some(4096));
-        assert_eq!(uri.extension_number::<u64>("unit"), None);
-        assert_eq!(uri.extension_number::<u64>("empty"), None);
-        assert_eq!(uri.extension_number::<i64>("sign"), None);
-        assert_eq!(uri.extension_number::<u64>("absent"), None);
+        assert_eq!(uri.extension_number::<u64>("size").unwrap(), Some(4096));
+        assert_eq!(uri.extension_number::<u64>("absent").unwrap(), None);
+        assert!(uri.extension_number::<u64>("unit").is_err());
+        assert!(uri.extension_number::<u64>("empty").is_err());
+        assert!(uri.extension_number::<i64>("sign").is_err());
     }
 
     #[test]

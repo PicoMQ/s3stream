@@ -923,6 +923,18 @@ impl StorageInner {
         });
     }
 
+    fn poison(&self, context: &Arc<TaskContext>, step: &str, reason: String) {
+        tracing::error!(%reason, "[FATAL] {step} stream set object failed, poisoning the commit pipeline");
+        let _ = self.poisoned.set(reason.clone());
+        self.fail_task(context, reason);
+    }
+
+    fn fail_task(&self, context: &Arc<TaskContext>, reason: String) {
+        context.cf.complete(Err(reason.clone()));
+        context.trim_cf.complete(Err(reason));
+        self.remove_inflight(context);
+    }
+
     fn remove_inflight(&self, context: &Arc<TaskContext>) {
         let mut inflight = self.inflight_tasks.lock().expect("inflight poisoned");
         inflight.retain(|c| !Arc::ptr_eq(c, context));
@@ -994,12 +1006,7 @@ async fn prepare_worker(
             task.prepare(&*inner.object_manager).await
         };
         if let Err(e) = prepare_result {
-            let reason = e.to_string();
-            tracing::error!(%reason, "[FATAL] prepare stream set object failed; poisoning commit pipeline");
-            let _ = inner.poisoned.set(reason.clone());
-            context.cf.complete(Err(reason.clone()));
-            context.trim_cf.complete(Err(reason));
-            inner.remove_inflight(&context);
+            inner.poison(&context, "prepare", e.to_string());
             continue;
         }
         // Upload concurrently. Completion signaled via upload_done.
@@ -1027,9 +1034,7 @@ async fn commit_worker(
     while let Some(context) = rx.recv().await {
         let Some(inner) = weak.upgrade() else { return };
         if let Some(reason) = inner.poisoned.get() {
-            context.cf.complete(Err(reason.clone()));
-            context.trim_cf.complete(Err(reason.clone()));
-            inner.remove_inflight(&context);
+            inner.fail_task(&context, reason.clone());
             continue;
         }
         let result = async {
@@ -1056,13 +1061,7 @@ async fn commit_worker(
                 context.cf.complete(Ok(()));
                 inner.remove_inflight(&context);
             }
-            Err(reason) => {
-                tracing::error!(%reason, "[FATAL] commit stream set object failed; poisoning commit pipeline");
-                let _ = inner.poisoned.set(reason.clone());
-                context.cf.complete(Err(reason.clone()));
-                context.trim_cf.complete(Err(reason));
-                inner.remove_inflight(&context);
-            }
+            Err(reason) => inner.poison(&context, "commit", reason),
         }
     }
 }

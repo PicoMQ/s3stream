@@ -39,13 +39,44 @@ const CLOSE_PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 /// so this fake offset sorts below every real offset.
 pub(crate) const SNAPSHOT_FAKE_OFFSET: u64 = u64::MAX;
 
-/// `(base_offset, record_count, durability)` from a synchronous append
-/// admission ([`S3Stream::admit_append`]).
-type AdmittedAppend = (
-    u64,
-    u32,
-    futures::future::BoxFuture<'static, Result<(), StreamError>>,
-);
+struct AdmittedAppend {
+    stream_id: u64,
+    epoch: u64,
+    offset: u64,
+    count: u32,
+    confirm: Arc<ConfirmOffset>,
+    durable: futures::future::BoxFuture<'static, Result<(), StreamError>>,
+}
+
+impl AdmittedAppend {
+    async fn finish(self) -> Result<AppendResult, StreamError> {
+        match self.durable.await {
+            Ok(()) => {
+                self.confirm
+                    .complete(self.offset, self.offset + self.count as u64);
+                Ok(AppendResult {
+                    base_offset: self.offset,
+                })
+            }
+            Err(e) => {
+                // WAL retries appends internally. An error surfacing here means
+                // the stream is fenced (newer epoch) or the WAL is closed. Stop
+                // accepting writes either way.
+                self.confirm.fail(self.offset);
+                if matches!(e, StreamError::Fenced { .. }) {
+                    tracing::info!(
+                        stream_id = self.stream_id,
+                        epoch = self.epoch,
+                        "append fenced"
+                    );
+                } else {
+                    tracing::warn!(stream_id = self.stream_id, error = %e, "stream append fail");
+                }
+                Err(e)
+            }
+        }
+    }
+}
 
 struct ConfirmOffset {
     offset: AtomicU64,
@@ -98,12 +129,16 @@ impl ConfirmOffset {
         self.changed.notify_waiters();
     }
 
-    fn advance_snapshot_read(&self, offset: u64, next_offset: &AtomicU64) {
-        let _completed = self.completed();
-        if (offset as i64) > (self.load() as i64) {
-            self.offset.store(offset, Ordering::Release);
+    fn raise(&self, offset: u64) -> u64 {
+        let raised = self
+            .offset
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                ((offset as i64) > (current as i64)).then_some(offset)
+            });
+        match raised {
+            Ok(_) => offset,
+            Err(current) => current,
         }
-        next_offset.store(self.load(), Ordering::Release);
     }
 
     async fn reached(&self, offset: u64) -> bool {
@@ -186,6 +221,7 @@ pub struct S3Stream {
     trim_lock: tokio::sync::Mutex<()>,
     close_result: tokio::sync::Mutex<Option<Result<(), String>>>,
     snapshot_read: bool,
+    snapshot_confirm_lock: std::sync::Mutex<()>,
     listener_handle: std::sync::Mutex<Option<Arc<dyn StreamMetadataListenerHandle>>>,
     append_lock: std::sync::Mutex<()>,
 }
@@ -214,6 +250,7 @@ impl S3Stream {
             trim_lock: tokio::sync::Mutex::new(()),
             close_result: tokio::sync::Mutex::new(None),
             snapshot_read,
+            snapshot_confirm_lock: std::sync::Mutex::new(()),
             listener_handle: std::sync::Mutex::new(None),
             append_lock: std::sync::Mutex::new(()),
         }
@@ -249,8 +286,16 @@ impl S3Stream {
         self.status.fetch_or(mask, Ordering::AcqRel);
     }
 
-    /// Admission + reservation + synchronous WAL submit: the shared prefix of
-    /// [`Self::spawn_append`]. After this returns,
+    fn advance_snapshot_read(&self, offset: u64) {
+        let _guard = self
+            .snapshot_confirm_lock
+            .lock()
+            .expect("snapshot confirm poisoned");
+        let confirmed = self.confirm.raise(offset);
+        self.next_offset.store(confirmed, Ordering::Release);
+    }
+
+    /// Admission + reservation + synchronous WAL submit. After this returns,
     /// the offset range is reserved and the record is in the storage pipeline
     /// in call order.
     fn admit_append(
@@ -277,7 +322,14 @@ impl S3Stream {
         );
         let durable = self.storage.submit(context, record);
         drop(guard);
-        Ok((offset, count, durable))
+        Ok(AdmittedAppend {
+            stream_id: self.stream_id,
+            epoch: self.epoch,
+            offset,
+            count,
+            confirm: Arc::clone(&self.confirm),
+            durable,
+        })
     }
 
     fn spawn_append(
@@ -293,12 +345,11 @@ impl S3Stream {
         }
         let start = std::time::Instant::now();
         let guard = self.pending_appends.begin();
-        let (offset, count, durable) = self.admit_append(context, batch)?;
-        let confirm = Arc::clone(&self.confirm);
-        let (stream_id, epoch) = (self.stream_id, self.epoch);
+        let admitted = self.admit_append(context, batch)?;
+        let offset = admitted.offset;
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let outcome = finish_append(&confirm, stream_id, epoch, offset, count, durable.await);
+            let outcome = admitted.finish().await;
             crate::metrics::record_operation_latency(
                 crate::metrics::S3Operation::AppendStream,
                 start.elapsed().as_nanos() as i64,
@@ -418,36 +469,6 @@ impl S3Stream {
     }
 }
 
-fn finish_append(
-    confirm: &ConfirmOffset,
-    stream_id: u64,
-    epoch: u64,
-    offset: u64,
-    count: u32,
-    result: Result<(), StreamError>,
-) -> Result<AppendResult, StreamError> {
-    match result {
-        Ok(()) => {
-            confirm.complete(offset, offset + count as u64);
-            Ok(AppendResult {
-                base_offset: offset,
-            })
-        }
-        Err(e) => {
-            // WAL retries appends internally. An error surfacing here means
-            // the stream is fenced (newer epoch) or the WAL is closed. Stop
-            // accepting writes either way.
-            confirm.fail(offset);
-            if matches!(e, StreamError::Fenced { .. }) {
-                tracing::info!(stream_id, epoch, "append fenced");
-            } else {
-                tracing::warn!(stream_id, error = %e, "stream append fail");
-            }
-            Err(e)
-        }
-    }
-}
-
 #[async_trait]
 impl Stream for S3Stream {
     fn stream_id(&self) -> u64 {
@@ -472,8 +493,7 @@ impl Stream for S3Stream {
                 "Only snapshot-read mode support set confirmOffset".into(),
             ));
         }
-        self.confirm
-            .advance_snapshot_read(offset, &self.next_offset);
+        self.advance_snapshot_read(offset);
         Ok(())
     }
 
@@ -596,8 +616,7 @@ impl Stream for S3Stream {
 
 impl StreamMetadataListener for S3Stream {
     fn on_new_stream_metadata(&self, metadata: StreamMetadata) {
-        self.confirm
-            .advance_snapshot_read(metadata.end_offset, &self.next_offset);
+        self.advance_snapshot_read(metadata.end_offset);
         self.start_offset
             .store(metadata.start_offset, Ordering::Release);
     }
