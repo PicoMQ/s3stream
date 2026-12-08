@@ -98,7 +98,7 @@ impl ConfirmOffset {
         self.changed.notify_waiters();
     }
 
-    fn follow(&self, offset: u64, next_offset: &AtomicU64) {
+    fn advance_snapshot_read(&self, offset: u64, next_offset: &AtomicU64) {
         let _completed = self.completed();
         if (offset as i64) > (self.load() as i64) {
             self.offset.store(offset, Ordering::Release);
@@ -298,7 +298,7 @@ impl S3Stream {
         let (stream_id, epoch) = (self.stream_id, self.epoch);
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let outcome = complete(&confirm, stream_id, epoch, offset, count, durable.await);
+            let outcome = finish_append(&confirm, stream_id, epoch, offset, count, durable.await);
             crate::metrics::record_operation_latency(
                 crate::metrics::S3Operation::AppendStream,
                 start.elapsed().as_nanos() as i64,
@@ -418,7 +418,7 @@ impl S3Stream {
     }
 }
 
-fn complete(
+fn finish_append(
     confirm: &ConfirmOffset,
     stream_id: u64,
     epoch: u64,
@@ -472,7 +472,8 @@ impl Stream for S3Stream {
                 "Only snapshot-read mode support set confirmOffset".into(),
             ));
         }
-        self.confirm.follow(offset, &self.next_offset);
+        self.confirm
+            .advance_snapshot_read(offset, &self.next_offset);
         Ok(())
     }
 
@@ -595,7 +596,8 @@ impl Stream for S3Stream {
 
 impl StreamMetadataListener for S3Stream {
     fn on_new_stream_metadata(&self, metadata: StreamMetadata) {
-        self.confirm.follow(metadata.end_offset, &self.next_offset);
+        self.confirm
+            .advance_snapshot_read(metadata.end_offset, &self.next_offset);
         self.start_offset
             .store(metadata.start_offset, Ordering::Release);
     }
@@ -1054,11 +1056,11 @@ mod tests {
         );
     }
 
-    struct ManualStorage {
+    struct CompletedByTest {
         results: Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), StreamError>>>>,
     }
 
-    impl ManualStorage {
+    impl CompletedByTest {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 results: Mutex::new(Vec::new()),
@@ -1073,7 +1075,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl Storage for ManualStorage {
+    impl Storage for CompletedByTest {
         async fn startup(&self) -> Result<(), StreamError> {
             Ok(())
         }
@@ -1113,7 +1115,7 @@ mod tests {
         }
     }
 
-    fn manual_stream(storage: &Arc<ManualStorage>) -> Arc<S3Stream> {
+    fn stream_on(storage: &Arc<CompletedByTest>) -> Arc<S3Stream> {
         Arc::new(S3Stream::new(
             42,
             3,
@@ -1133,8 +1135,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_confirm_offset_advances_only_over_appends_that_are_all_durable() {
-        let storage = ManualStorage::new();
-        let s = manual_stream(&storage);
+        let storage = CompletedByTest::new();
+        let s = stream_on(&storage);
         let first = submit(&s, 2);
         let second = submit(&s, 2);
         let third = submit(&s, 2);
@@ -1156,8 +1158,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_append_does_not_hide_the_append_after_it() {
-        let storage = ManualStorage::new();
-        let s = manual_stream(&storage);
+        let storage = CompletedByTest::new();
+        let s = stream_on(&storage);
         let first = submit(&s, 2);
         let empty = submit(&s, 0);
         let last = submit(&s, 2);
@@ -1174,8 +1176,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_confirmation_does_not_pass_an_earlier_append_that_failed() {
-        let storage = ManualStorage::new();
-        let s = manual_stream(&storage);
+        let storage = CompletedByTest::new();
+        let s = stream_on(&storage);
         let failing = submit(&s, 2);
         let later = submit(&s, 2);
 
@@ -1198,8 +1200,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_append_that_its_caller_dropped_still_becomes_confirmed() {
-        let storage = ManualStorage::new();
-        let s = manual_stream(&storage);
+        let storage = CompletedByTest::new();
+        let s = stream_on(&storage);
         let appending = tokio::spawn({
             let s = Arc::clone(&s);
             async move { s.append(AppendContext::default(), batch(1, b"x")).await }
