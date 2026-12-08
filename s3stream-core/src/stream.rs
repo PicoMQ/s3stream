@@ -132,7 +132,7 @@ impl ConfirmOffset {
     fn raise(&self, offset: u64) -> u64 {
         let raised = self
             .offset
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 ((offset as i64) > (current as i64)).then_some(offset)
             });
         match raised {
