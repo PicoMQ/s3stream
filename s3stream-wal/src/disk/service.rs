@@ -22,7 +22,7 @@ use super::header::{self, DeviceHeader};
 use super::host::Host;
 use super::index::IndexedBulk;
 use super::recover::Scan;
-use super::ring::Ring;
+use super::ring::{Ring, first_record_offset};
 use super::writer::DiskWalWriter;
 
 pub struct DiskWalService {
@@ -33,7 +33,6 @@ pub struct DiskWalService {
 }
 
 struct Opened {
-    header: DeviceHeader,
     ring: Ring,
     writer: Arc<DiskWalWriter>,
 }
@@ -113,7 +112,6 @@ impl DiskWalService {
         )?;
 
         Ok(Opened {
-            header,
             ring,
             writer: Arc::new(writer),
         })
@@ -167,7 +165,17 @@ impl DiskWalService {
             blocking(move || ring.read(device.as_ref(), indexed.offset, indexed.size)).await?;
 
         bulk::decode(&Bytes::from_owner(buffer))
-            .ok_or_else(|| WalError::Recovery(format!("the bulk at {} is damaged", indexed.offset)))
+            .filter(|records| {
+                records.first().is_some_and(|first| {
+                    first.record_offset.offset == first_record_offset(indexed.offset)
+                })
+            })
+            .ok_or_else(|| {
+                WalError::Recovery(format!(
+                    "the bulk at {} is damaged or was overwritten",
+                    indexed.offset
+                ))
+            })
     }
 
     fn opened(&self) -> Result<&Opened, WalError> {
@@ -269,7 +277,7 @@ impl WriteAheadLog for DiskWalService {
             return Box::pin(stream::once(async { Err(WalError::NotInitialized) }));
         };
 
-        let mut scan = Scan::new(self.device.clone(), opened.ring, opened.header);
+        let mut scan = Scan::new(self.device.clone(), opened.ring, opened.writer.header());
         let writer = opened.writer.clone();
         let (sender, receiver) = mpsc::channel(64);
         tokio::task::spawn_blocking(move || {
@@ -614,6 +622,21 @@ mod tests {
 
         assert!(service(&device, large).format().await.is_err());
         assert_eq!(device.writes(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_after_a_reset_returns_only_what_was_written_since() {
+        let device = device(16);
+        let (first, _) = reset_owner(&device, 1).await;
+        first.append(record(1, 0, 100)).await.unwrap();
+        first.shutdown_gracefully().await;
+
+        let (wal, before) = reset_owner(&device, 2).await;
+        wal.append(record(1, 9, 100)).await.unwrap();
+        let after = base_offsets(&drain(&wal).await);
+
+        assert_eq!(before, [0]);
+        assert_eq!(after, [9]);
     }
 
     #[tokio::test]
