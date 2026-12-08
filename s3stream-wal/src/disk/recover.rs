@@ -140,16 +140,17 @@ impl Iterator for Scan {
 mod tests {
     use s3stream_codec::{StreamRecordBatch, frame_record};
 
-    use crate::testing::{BULK_HEADER, NODE, START, base_offsets, device, record, scan};
+    use crate::testing::{
+        BULK_HEADER, FaultyDevice, NODE, START, base_offsets, device, record, scan,
+    };
 
     use super::super::device::Buffer;
-    use super::super::memory::MemoryDevice;
     use super::*;
 
     const EPOCH: u64 = 5;
     const BLOCKS: u64 = 16;
 
-    fn header(device: &MemoryDevice) -> DeviceHeader {
+    fn header(device: &FaultyDevice) -> DeviceHeader {
         DeviceHeader {
             sequence: 1,
             cluster: 1,
@@ -161,7 +162,7 @@ mod tests {
         }
     }
 
-    fn write_bytes(device: &MemoryDevice, offset: u64, bytes: &[u8]) -> u64 {
+    fn write_bytes(device: &FaultyDevice, offset: u64, bytes: &[u8]) -> u64 {
         let ring = Ring::new(device.size()).unwrap();
         let mut buffer = Buffer::zeroed(bytes.len() as u64);
         buffer[..bytes.len()].copy_from_slice(bytes);
@@ -171,7 +172,7 @@ mod tests {
     }
 
     fn write_bulk(
-        device: &MemoryDevice,
+        device: &FaultyDevice,
         offset: u64,
         node_id: u32,
         epoch: u64,
@@ -372,7 +373,7 @@ mod tests {
         let mut bytes = device.bytes();
         let ring = Ring::new(device.size()).unwrap();
         bytes[ring.position(START + first) as usize + 2000] ^= 0xFF;
-        let device = Arc::new(MemoryDevice::from_bytes(bytes));
+        let device = Arc::new(FaultyDevice::from_bytes(bytes));
 
         let (records, index) = scan(device.clone(), header(&device)).unwrap();
 
@@ -424,7 +425,7 @@ mod tests {
     #[test]
     fn a_long_log_is_read_through_more_than_one_read_ahead() {
         let blocks = 2 * READ_AHEAD / BLOCK_SIZE + 8;
-        let device = Arc::new(MemoryDevice::new((2 + blocks) * BLOCK_SIZE));
+        let device = Arc::new(FaultyDevice::new((2 + blocks) * BLOCK_SIZE));
         let mut offset = START;
         for base_offset in 0..blocks - 3 {
             offset += write_bulk(&device, offset, NODE, EPOCH, &[record(1, base_offset, 100)]);

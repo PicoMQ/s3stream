@@ -149,9 +149,8 @@ pub fn cluster(cluster_id: &str) -> u64 {
 mod tests {
     use proptest::prelude::*;
 
-    use crate::testing::{garbage, reopened, stored_header};
+    use crate::testing::{FaultyDevice, garbage, reopened, stored_header};
 
-    use super::super::memory::MemoryDevice;
     use super::*;
 
     const ZERO: [u8; BLOCK_SIZE as usize] = [0u8; BLOCK_SIZE as usize];
@@ -168,8 +167,8 @@ mod tests {
         }
     }
 
-    fn device() -> MemoryDevice {
-        MemoryDevice::new(16 * BLOCK_SIZE)
+    fn device() -> FaultyDevice {
+        FaultyDevice::new(16 * BLOCK_SIZE)
     }
 
     #[test]

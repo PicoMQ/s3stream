@@ -98,12 +98,12 @@ pub fn first_record_offset(bulk_offset: u64) -> u64 {
 mod tests {
     use proptest::prelude::*;
 
-    use super::super::memory::MemoryDevice;
     use super::*;
+    use crate::testing::FaultyDevice;
 
     #[test]
     fn a_ring_fits_a_device_at_least_as_large_as_its_capacity() {
-        let device = MemoryDevice::new(RING_START + 4 * BLOCK_SIZE);
+        let device = FaultyDevice::new(RING_START + 4 * BLOCK_SIZE);
 
         assert!(Ring::fit(RING_START + 4 * BLOCK_SIZE, &device).is_ok());
         assert!(Ring::fit(RING_START + 2 * BLOCK_SIZE, &device).is_ok());
@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn a_write_that_reaches_the_device_end_is_read_back_across_it() {
         let ring = Ring::new(RING_START + 4 * BLOCK_SIZE).unwrap();
-        let device = MemoryDevice::new(ring.capacity);
+        let device = FaultyDevice::new(ring.capacity);
         let mut written = Buffer::zeroed(2 * BLOCK_SIZE);
         written[..BLOCK_SIZE as usize].fill(1);
         written[BLOCK_SIZE as usize..].fill(2);
