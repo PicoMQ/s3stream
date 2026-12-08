@@ -352,6 +352,7 @@ mod tests {
         }
 
         let node_prefix = super::super::keys::node_prefix(
+            crate::testing::JAVA_NAMESPACE,
             manifest["cluster_id"].as_str().unwrap(),
             manifest["node_id"].as_u64().unwrap() as u32,
             None,

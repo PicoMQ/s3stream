@@ -106,8 +106,9 @@ impl WalHandle for DefaultWalHandle {
         let parsed = IdUri::parse(wal_config)?;
         check_object_wal_protocol(&parsed.protocol, wal_config)?;
         let storage = self.storage_for(&parsed, wal_config)?;
-        let reservation =
-            ObjectReservationService::new(storage, self.cluster_id.clone(), parsed.id);
+        let mut config = ObjectWalConfig::from_uri(wal_config)?;
+        config.cluster_id = self.cluster_id.clone();
+        let reservation = ObjectReservationService::new(storage, &config);
         reservation
             .acquire(node_id, node_epoch, options.failover_mode)
             .await
@@ -181,11 +182,8 @@ impl WalFactory for ObjectWalFactory {
         config.node_id = self.node_id;
         config.epoch = options.node_epoch;
         config.open_mode = options.open_mode;
-        config.reservation_service = Arc::new(ObjectReservationService::new(
-            Arc::clone(&storage),
-            self.cluster_id.clone(),
-            config.bucket_id,
-        ));
+        config.reservation_service =
+            Arc::new(ObjectReservationService::new(Arc::clone(&storage), &config));
         Ok(Arc::new(ObjectWalService::new(storage, config)))
     }
 }
@@ -216,7 +214,11 @@ mod tests {
             .await
             .unwrap();
 
-        let reservation = ObjectReservationService::new(Arc::clone(&storage), "c".into(), 0);
+        let config = ObjectWalConfig {
+            cluster_id: "c".into(),
+            ..ObjectWalConfig::from_uri(URI).unwrap()
+        };
+        let reservation = ObjectReservationService::new(Arc::clone(&storage), &config);
         assert!(reservation.verify(7, 1, false).await.unwrap());
 
         handle

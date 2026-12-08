@@ -18,6 +18,8 @@ v1 object:  {nodePrefix}{epoch}/wal/{startOffset}-{endOffset}
 ```
 
 - The md5 prefix spreads nodes across S3 key partitions.
+- `namespace` is the `namespace` parameter of the WAL location, empty by default. The
+  Java implementation writes `_kafka_`, and a host that must read such a WAL sets it.
 - `epoch` is the **node epoch** granted by the metadata plane at open time; a new epoch
   fences all previous writers of this WAL.
 - Offsets are logical byte offsets in the WAL's continuous address space.

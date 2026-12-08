@@ -201,7 +201,7 @@ impl Drop for BandwidthLimiter {
 
 /// Records directional network metrics while delegating throttling. After
 /// every consume it counts
-/// `kafka_stream_network_{in,out}bound_usage{type=<strategy>}`, records
+/// `s3stream_network_{in,out}bound_usage{type=<strategy>}`, records
 /// `..._limiter_queue_time{type}` when the request queued, and publishes the
 /// queue-size gauge. In SHARED mode both directions wrap the same underlying
 pub struct MeteredBandwidthLimiter {

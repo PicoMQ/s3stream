@@ -38,7 +38,7 @@ pub use s3stream_core::manager::{
     ObjectManager as ObjectManagerTrait, StreamManager as StreamManagerTrait, StreamState,
 };
 pub use s3stream_core::memory::{MemoryKvClient, MemoryMetadataManager};
-/// Metric names/labels (`kafka_stream_*`) and recording helpers. Hosts install a
+/// Metric names/labels (`s3stream_*`) and recording helpers. Hosts install a
 /// [`metrics`](https://docs.rs/metrics) recorder to export them.
 pub use s3stream_core::metrics;
 pub use s3stream_core::{

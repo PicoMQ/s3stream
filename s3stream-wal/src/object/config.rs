@@ -12,6 +12,7 @@ use crate::{NoopReservationService, OpenMode, ReservationService, WalError};
 pub struct ObjectWalConfig {
     /// Bucket URI this WAL was built from (IdURI format, reconstructable).
     pub uri: String,
+    pub namespace: String,
     pub cluster_id: String,
     pub node_id: u32,
     /// Node epoch granted by the metadata plane. Fences older writers.
@@ -41,6 +42,7 @@ impl ObjectWalConfig {
     pub fn defaults() -> Self {
         Self {
             uri: String::new(),
+            namespace: String::new(),
             cluster_id: String::new(),
             node_id: 0,
             epoch: 0,
@@ -78,6 +80,9 @@ impl ObjectWalConfig {
         let mut config = Self::defaults();
         config.uri = uri.to_string();
         config.bucket_id = parsed.id;
+        if let Some(namespace) = parsed.extension_str("namespace") {
+            config.namespace = namespace.to_owned();
+        }
         if let Some(v) = parsed.extension_number::<u64>("batchInterval") {
             config.batch_interval = Duration::from_millis(v);
         }
@@ -100,6 +105,15 @@ impl ObjectWalConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_namespace_is_empty_unless_the_location_names_one() {
+        let plain = ObjectWalConfig::from_uri("0@mem://wal").unwrap();
+        let named = ObjectWalConfig::from_uri("0@mem://wal?namespace=east_").unwrap();
+
+        assert_eq!(plain.namespace, "");
+        assert_eq!(named.namespace, "east_");
+    }
 
     #[test]
     fn defaults_match_java_builder() {

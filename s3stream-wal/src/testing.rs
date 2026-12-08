@@ -15,6 +15,7 @@ use crate::disk::recover::Scan;
 use crate::disk::ring::{RING_START, Ring};
 use crate::{RecoverResult, WriteAheadLog};
 
+pub const JAVA_NAMESPACE: &str = "_kafka_";
 pub const PATH: &str = "/dev/wal";
 pub const NODE: u32 = 3;
 pub const START: u64 = 40 * BLOCK_SIZE;

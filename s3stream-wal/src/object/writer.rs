@@ -105,6 +105,7 @@ pub struct ObjectWalWriter {
 impl ObjectWalWriter {
     pub fn new(storage: Arc<dyn ObjectStorage>, config: ObjectWalConfig) -> Self {
         let prefix = node_prefix(
+            &config.namespace,
             &config.cluster_id,
             config.node_id,
             Some(config.wal_type.as_str()),
