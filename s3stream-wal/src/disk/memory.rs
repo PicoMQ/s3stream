@@ -4,24 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::device::{BLOCK_SIZE, Device, check_range, floor_align};
+use super::device::{Device, check_range, floor_align};
 use super::host::Host;
 
-struct Crash {
-    write_index: u64,
-    landed: Vec<u64>,
-}
-
 pub struct MemoryDevice {
-    state: Mutex<State>,
-}
-
-struct State {
-    bytes: Vec<u8>,
-    writes: u64,
-    crash: Option<Crash>,
-    crashed: bool,
-    failing_reads: bool,
+    bytes: Mutex<Vec<u8>>,
 }
 
 impl MemoryDevice {
@@ -29,98 +16,49 @@ impl MemoryDevice {
         Self::from_bytes(vec![0u8; floor_align(size) as usize])
     }
 
-    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
-            state: Mutex::new(State {
-                bytes,
-                writes: 0,
-                crash: None,
-                crashed: false,
-                failing_reads: false,
-            }),
+            bytes: Mutex::new(bytes),
         }
     }
 
-    pub fn bytes(&self) -> Vec<u8> {
-        self.state().bytes.clone()
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        self.stored().clone()
     }
 
-    pub fn writes(&self) -> u64 {
-        self.state().writes
-    }
-
-    pub fn crash_at(&self, write_index: u64, landed: Vec<u64>) {
-        self.state().crash = Some(Crash {
-            write_index,
-            landed,
-        });
-    }
-
-    pub fn fail_reads(&self, failing: bool) {
-        self.state().failing_reads = failing;
-    }
-
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("memory device poisoned")
-    }
-}
-
-impl State {
-    fn write(&mut self, position: u64, buffer: &[u8]) -> io::Result<()> {
-        check_range(self.bytes.len() as u64, position, buffer.len() as u64)?;
-        if self.crashed {
-            return Err(io::Error::other("the memory device crashed"));
-        }
-
-        let write_index = self.writes;
-        self.writes += 1;
-
-        let crash = self.crash.take_if(|crash| crash.write_index == write_index);
-        let block = BLOCK_SIZE as usize;
-        for (index, bytes) in buffer.chunks(block).enumerate() {
-            let lands = crash
-                .as_ref()
-                .is_none_or(|crash| crash.landed.contains(&(index as u64)));
-            if lands {
-                let start = position as usize + index * block;
-                self.bytes[start..start + block].copy_from_slice(bytes);
-            }
-        }
-
-        if crash.is_some() {
-            self.crashed = true;
-            return Err(io::Error::other("the memory device crashed"));
-        }
-        Ok(())
+    fn stored(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.bytes.lock().expect("memory device poisoned")
     }
 }
 
 impl Device for MemoryDevice {
     fn size(&self) -> u64 {
-        self.state().bytes.len() as u64
+        self.stored().len() as u64
     }
 
     fn read(&self, position: u64, buffer: &mut [u8]) -> io::Result<()> {
-        let state = self.state();
-        check_range(state.bytes.len() as u64, position, buffer.len() as u64)?;
-        if state.crashed || state.failing_reads {
-            return Err(io::Error::other("the memory device failed a read"));
-        }
+        let bytes = self.stored();
+        check_range(bytes.len() as u64, position, buffer.len() as u64)?;
 
         let start = position as usize;
-        let end = start + buffer.len();
-        buffer.copy_from_slice(&state.bytes[start..end]);
+        buffer.copy_from_slice(&bytes[start..start + buffer.len()]);
         Ok(())
     }
 
     fn write(&self, position: u64, buffer: &[u8]) -> io::Result<()> {
-        self.state().write(position, buffer)
+        let mut bytes = self.stored();
+        check_range(bytes.len() as u64, position, buffer.len() as u64)?;
+
+        let start = position as usize;
+        bytes[start..start + buffer.len()].copy_from_slice(buffer);
+        Ok(())
     }
 }
 
 #[derive(Default)]
 pub struct MemoryHost {
-    attached: Mutex<HashMap<PathBuf, Arc<MemoryDevice>>>,
+    attached: Mutex<HashMap<PathBuf, Arc<dyn Device>>>,
     process: Arc<Process>,
 }
 
@@ -137,7 +75,7 @@ impl Process {
 }
 
 impl MemoryHost {
-    pub fn attach(&self, path: impl Into<PathBuf>, device: Arc<MemoryDevice>) {
+    pub fn attach(&self, path: impl Into<PathBuf>, device: Arc<dyn Device>) {
         self.attached
             .lock()
             .expect("attachments poisoned")
@@ -149,7 +87,7 @@ impl MemoryHost {
         self.process.exclusive().clear();
     }
 
-    fn attached(&self, path: &Path) -> io::Result<Arc<MemoryDevice>> {
+    fn attached(&self, path: &Path) -> io::Result<Arc<dyn Device>> {
         self.attached
             .lock()
             .expect("attachments poisoned")
@@ -195,7 +133,7 @@ impl Host for MemoryHost {
 }
 
 struct ExclusiveDevice {
-    device: Arc<MemoryDevice>,
+    device: Arc<dyn Device>,
     process: Arc<Process>,
     opened_after: u64,
     path: PathBuf,
@@ -241,13 +179,16 @@ impl Drop for ExclusiveDevice {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{PATH, filled, host, reopened};
+    use crate::testing::{PATH, filled};
 
-    use super::super::device::Buffer;
+    use super::super::device::{BLOCK_SIZE, Buffer};
     use super::*;
 
-    fn block(device: &MemoryDevice, index: u64) -> u8 {
-        device.bytes()[(index * BLOCK_SIZE) as usize]
+    fn attached() -> MemoryHost {
+        let host = MemoryHost::default();
+        host.attach(PATH, Arc::new(MemoryDevice::new(8 * BLOCK_SIZE)));
+
+        host
     }
 
     #[test]
@@ -259,59 +200,6 @@ mod tests {
         let mut read = Buffer::zeroed(BLOCK_SIZE);
         device.read(3 * BLOCK_SIZE, &mut read).unwrap();
         assert!(read.iter().all(|byte| *byte == 4));
-        assert_eq!(device.writes(), 1);
-    }
-
-    #[test]
-    fn a_crash_lands_only_the_chosen_blocks_of_that_write() {
-        let device = MemoryDevice::new(8 * BLOCK_SIZE);
-        device.write(0, &filled(1, 1)).unwrap();
-        device.crash_at(1, vec![0, 2]);
-
-        let torn = device.write(BLOCK_SIZE, &filled(2, 3));
-
-        assert!(torn.is_err());
-        assert_eq!(
-            [0, 1, 2, 3].map(|index| block(&device, index)),
-            [1, 2, 0, 2]
-        );
-    }
-
-    #[test]
-    fn nothing_is_written_or_read_after_a_crash() {
-        let device = MemoryDevice::new(8 * BLOCK_SIZE);
-        device.crash_at(0, vec![]);
-        device.write(0, &filled(1, 1)).unwrap_err();
-
-        assert!(device.write(BLOCK_SIZE, &filled(2, 1)).is_err());
-        assert!(device.read(0, &mut Buffer::zeroed(BLOCK_SIZE)).is_err());
-        assert!(device.bytes().iter().all(|byte| *byte == 0));
-    }
-
-    #[test]
-    fn the_bytes_of_a_crashed_device_open_as_a_new_one() {
-        let device = MemoryDevice::new(8 * BLOCK_SIZE);
-        device.write(0, &filled(3, 1)).unwrap();
-        device.crash_at(1, vec![]);
-        device.write(BLOCK_SIZE, &filled(4, 1)).unwrap_err();
-
-        let reopened = reopened(&device);
-
-        let mut read = Buffer::zeroed(2 * BLOCK_SIZE);
-        reopened.read(0, &mut read).unwrap();
-        assert!(read[..BLOCK_SIZE as usize].iter().all(|byte| *byte == 3));
-        assert!(read[BLOCK_SIZE as usize..].iter().all(|byte| *byte == 0));
-    }
-
-    #[test]
-    fn failing_reads_can_be_switched_on_and_off() {
-        let device = MemoryDevice::new(8 * BLOCK_SIZE);
-        device.fail_reads(true);
-
-        assert!(device.read(0, &mut Buffer::zeroed(BLOCK_SIZE)).is_err());
-
-        device.fail_reads(false);
-        assert!(device.read(0, &mut Buffer::zeroed(BLOCK_SIZE)).is_ok());
     }
 
     #[test]
@@ -325,8 +213,7 @@ mod tests {
 
     #[test]
     fn a_device_opens_once_until_it_is_closed() {
-        let device = Arc::new(MemoryDevice::new(8 * BLOCK_SIZE));
-        let host = host(&device);
+        let host = attached();
         let held = host.open_exclusive(Path::new(PATH)).unwrap();
 
         let beside = host.open_exclusive(Path::new(PATH)).err().unwrap();
@@ -339,8 +226,7 @@ mod tests {
 
     #[test]
     fn an_exited_process_leaves_dead_handles_and_a_free_device() {
-        let device = Arc::new(MemoryDevice::new(8 * BLOCK_SIZE));
-        let host = host(&device);
+        let host = attached();
         let held = host.open_exclusive(Path::new(PATH)).unwrap();
 
         host.exit_process();
