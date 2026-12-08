@@ -78,29 +78,29 @@ impl Host for LinuxHost {
 
     fn allocate(&self, path: &Path, size: u64) -> io::Result<()> {
         let directory = directory(path);
-        let file = step("creating a file in", directory, || {
+        let file = with_context("creating a file in", directory, || {
             let flags = OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC;
             rustix::fs::open(directory, flags, Mode::RUSR | Mode::WUSR)
         })?;
 
-        step("allocating", path, || {
+        with_context("allocating", path, || {
             rustix::fs::fallocate(&file, FallocateFlags::empty(), 0, size)
         })?;
-        step("syncing", path, || rustix::fs::fsync(&file))?;
+        with_context("syncing", path, || rustix::fs::fsync(&file))?;
         let opened = format!("/proc/self/fd/{}", file.as_raw_fd());
-        step("naming", path, || {
+        with_context("naming", path, || {
             rustix::fs::linkat(CWD, opened.as_str(), CWD, path, AtFlags::SYMLINK_FOLLOW)
         })?;
 
-        let parent = step("opening", directory, || {
+        let parent = with_context("opening", directory, || {
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
             rustix::fs::open(directory, flags, Mode::empty())
         })?;
-        step("syncing", directory, || rustix::fs::fsync(&parent))
+        with_context("syncing", directory, || rustix::fs::fsync(&parent))
     }
 }
 
-fn step<T>(
+fn with_context<T>(
     action: &str,
     path: &Path,
     call: impl FnOnce() -> rustix::io::Result<T>,

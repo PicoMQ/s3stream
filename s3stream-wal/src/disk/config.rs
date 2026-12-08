@@ -43,28 +43,17 @@ impl DiskWalConfig {
 
         config.uri = uri.to_owned();
         config.path = parsed.path.clone();
-        config.capacity = size(&parsed, "capacity")?;
+        config.capacity = parsed.extension_number("capacity")?;
 
-        if let Some(bytes) = size(&parsed, "maxBulkBytes")? {
+        if let Some(bytes) = parsed.extension_number("maxBulkBytes")? {
             config.max_bulk_bytes = bytes;
         }
-        if let Some(bytes) = size(&parsed, "maxUnflushedBytes")? {
+        if let Some(bytes) = parsed.extension_number("maxUnflushedBytes")? {
             config.max_unflushed_bytes = bytes;
         }
 
         Ok(config)
     }
-}
-
-fn size(parsed: &IdUri, key: &str) -> Result<Option<u64>, WalError> {
-    let Some(value) = parsed.extension_str(key) else {
-        return Ok(None);
-    };
-
-    value
-        .parse()
-        .map(Some)
-        .map_err(|_| WalError::Refused(format!("{key} must be a number of bytes, not {value:?}")))
 }
 
 #[cfg(test)]
@@ -111,7 +100,7 @@ mod tests {
             let refused = DiskWalConfig::from_uri(uri).err().unwrap();
 
             assert!(
-                refused.to_string().contains("must be a number of bytes"),
+                refused.to_string().contains("is not a whole number"),
                 "{uri}: {refused}"
             );
         }
