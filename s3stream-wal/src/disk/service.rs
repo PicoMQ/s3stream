@@ -52,8 +52,7 @@ impl DiskWalService {
         let path = Path::new(&config.path);
         let device = match host.open_exclusive(path) {
             Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
-                let capacity = config.capacity.ok_or_else(|| absent(path))?;
-                host.allocate(path, capacity)?;
+                create(host, path, config.capacity)?;
                 host.open_exclusive(path)?
             }
             opened => opened?,
@@ -317,14 +316,31 @@ async fn blocking<T: Send + 'static>(
     Ok(done?)
 }
 
-fn absent(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        format!(
-            "{} does not exist. Give the location a capacity to create it as a file",
-            path.display()
-        ),
-    )
+fn create(host: &dyn Host, path: &Path, capacity: Option<u64>) -> io::Result<()> {
+    let Some(capacity) = capacity else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} does not exist. Give the location a capacity to create it as a file",
+                path.display()
+            ),
+        ));
+    };
+    let size = floor_align(capacity);
+    if Ring::new(size).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a capacity of {capacity} bytes cannot hold a disk WAL, so {} was not created",
+                path.display()
+            ),
+        ));
+    }
+
+    match host.allocate(path, size) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        allocated => allocated,
+    }
 }
 
 fn random_offset() -> u64 {
@@ -548,6 +564,34 @@ mod tests {
 
         assert_eq!(created.device.size(), RING_START + 16 * BLOCK_SIZE);
         assert!(created.formatted().await.unwrap());
+    }
+
+    #[test]
+    fn a_capacity_that_cannot_hold_the_wal_creates_nothing() {
+        let host = MemoryHost::default();
+        let small = DiskWalConfig {
+            capacity: Some(RING_START),
+            ..config(1)
+        };
+
+        let refused = DiskWalService::open(&host, small).err().unwrap();
+        let after = DiskWalService::open(&host, config(1)).err().unwrap();
+
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(after.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_capacity_off_a_block_creates_whole_blocks() {
+        let host = MemoryHost::default();
+        let unaligned = DiskWalConfig {
+            capacity: Some(RING_START + 16 * BLOCK_SIZE + 100),
+            ..config(1)
+        };
+
+        let created = DiskWalService::open(&host, unaligned).unwrap();
+
+        assert_eq!(created.device.size(), RING_START + 16 * BLOCK_SIZE);
     }
 
     #[test]

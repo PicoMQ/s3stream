@@ -43,17 +43,28 @@ impl DiskWalConfig {
 
         config.uri = uri.to_owned();
         config.path = parsed.path.clone();
-        config.capacity = parsed.extension_number("capacity");
+        config.capacity = size(&parsed, "capacity")?;
 
-        if let Some(bytes) = parsed.extension_number("maxBulkBytes") {
+        if let Some(bytes) = size(&parsed, "maxBulkBytes")? {
             config.max_bulk_bytes = bytes;
         }
-        if let Some(bytes) = parsed.extension_number("maxUnflushedBytes") {
+        if let Some(bytes) = size(&parsed, "maxUnflushedBytes")? {
             config.max_unflushed_bytes = bytes;
         }
 
         Ok(config)
     }
+}
+
+fn size(parsed: &IdUri, key: &str) -> Result<Option<u64>, WalError> {
+    let Some(value) = parsed.extension_str(key) else {
+        return Ok(None);
+    };
+
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| WalError::Refused(format!("{key} must be a number of bytes, not {value:?}")))
 }
 
 #[cfg(test)]
@@ -91,12 +102,19 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_is_not_a_number_is_ignored() {
-        let config =
-            DiskWalConfig::from_uri("0@disk:///dev/wal?capacity=8g&maxBulkBytes=").unwrap();
+    fn a_value_that_is_not_a_number_is_refused() {
+        for uri in [
+            "0@disk:///dev/wal?capacity=8g",
+            "0@disk:///dev/wal?maxBulkBytes=",
+            "0@disk:///dev/wal?maxUnflushedBytes=-1",
+        ] {
+            let refused = DiskWalConfig::from_uri(uri).err().unwrap();
 
-        assert_eq!(config.capacity, None);
-        assert_eq!(config.max_bulk_bytes, 262_144);
+            assert!(
+                refused.to_string().contains("must be a number of bytes"),
+                "{uri}: {refused}"
+            );
+        }
     }
 
     #[test]

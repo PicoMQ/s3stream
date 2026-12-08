@@ -279,9 +279,12 @@ appends wait for a forced upload.
   to its full size. A sparse file can run out of space on a later write, which fails
   the WAL.
 - A path that does not exist is created as a regular file when the location carries a
-  `capacity`. The file is allocated to that size before it appears under its name, so
-  a crash while it is created leaves no file. Without a `capacity` a missing path is
-  an error. An existing file or device is never replaced.
+  `capacity` that holds the header and at least one block. The file is created without
+  a name, allocated to the capacity rounded down to a block, synced, and only then linked
+  under the path. A crash before the link leaves no file. A path that already exists is
+  never replaced: when two processes create it at once, one links it and the other opens
+  it. Without a `capacity` a missing path is an error. Creating needs a file system that
+  supports files without a name (`O_TMPFILE`), as ext4, xfs and btrfs do.
 
 ## Invariants
 
@@ -352,7 +355,7 @@ Appends through the disk WAL, io2 with 1,000 IOPS, 1 KiB records unless noted,
 | `bulk.rs` | The bulk header, the record order inside a bulk, the size of a frame and of an encoded bulk, and encoding and decoding a whole bulk. The object WAL builds its bulks here, and its bytes do not change. Record frames stay in `s3stream-codec` |
 | `disk/mod.rs` | The exported names |
 | `disk/device.rs` | The block size and alignment, the device trait and the block-aligned buffer |
-| `disk/host.rs` | The host trait: open a device path exclusively. The current host of the process |
+| `disk/host.rs` | The host trait: open a device path exclusively, and create a missing file at a size. The current host of the process |
 | `disk/linux.rs` | The raw device and the host on Linux. The only code that calls the operating system |
 | `disk/memory.rs` | The in-memory device, which can tear a write, fail reads and crash, and the in-memory host, which refuses a second exclusive open until its process exits |
 | `disk/header.rs` | The device header: its two slots, creating, loading and storing it, and the digest that names a cluster |

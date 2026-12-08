@@ -102,7 +102,8 @@ pub fn parse_wal_objects(objects: Vec<ObjectInfo>) -> Vec<WalObject> {
                     key: key.clone(),
                     epoch,
                     start_offset,
-                    end_offset: start_offset + object.size - BULK_HEADER_SIZE_V0 as u64,
+                    end_offset: start_offset
+                        + object.size.checked_sub(BULK_HEADER_SIZE_V0 as u64)?,
                     size: object.size,
                 })
             }
@@ -225,6 +226,15 @@ mod tests {
                 case["path_v1"].as_str().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn a_v0_object_shorter_than_its_header_is_skipped() {
+        let prefix = node_prefix("c", 2, None);
+
+        let parsed = parse_wal_objects(vec![info(&format!("{prefix}5/wal/0"), 10)]);
+
+        assert!(parsed.is_empty());
     }
 
     #[test]

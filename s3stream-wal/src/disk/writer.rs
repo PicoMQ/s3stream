@@ -49,11 +49,11 @@ struct State {
     reset: Option<Completion>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Phase {
     Unreset,
     Open,
-    Failed,
+    Failed(String),
     Shutdown,
 }
 
@@ -101,7 +101,8 @@ struct FailOnPanic<'a>(&'a Shared);
 impl Drop for FailOnPanic<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.fail(Waiters::default());
+            self.0
+                .fail(Waiters::default(), "the writer thread panicked".into());
         }
     }
 }
@@ -156,7 +157,7 @@ impl DiskWalWriter {
 
         Ok(PendingAppend {
             durable: durable
-                .map(|result| result.unwrap_or_else(|_| Err(failed())))
+                .map(|result| result.unwrap_or_else(|_| Err(stopped())))
                 .boxed(),
         })
     }
@@ -222,13 +223,13 @@ impl DiskWalWriter {
         let (completion, completed) = oneshot::channel();
         {
             let mut state = self.shared.state();
-            self.shared.check_phase(state.phase)?;
+            self.shared.check_phase(&state.phase)?;
 
             enqueue(&mut state, completion)?;
         }
         self.shared.wake.notify_all();
 
-        completed.await.unwrap_or_else(|_| Err(failed()))
+        completed.await.unwrap_or_else(|_| Err(stopped()))
     }
 }
 
@@ -252,8 +253,8 @@ impl State {
         self.next_offset += size;
     }
 
-    fn fail(&mut self) -> Waiters {
-        self.phase = Phase::Failed;
+    fn fail(&mut self, cause: String) -> Waiters {
+        self.phase = Phase::Failed(cause);
 
         let sealed = self.sealed.drain(..).flat_map(|sealed| sealed.records);
         let active = std::mem::take(&mut self.active).records;
@@ -273,7 +274,7 @@ impl Shared {
 
     fn shutdown(&self) {
         let mut state = self.state();
-        if state.phase != Phase::Failed {
+        if !matches!(state.phase, Phase::Failed(_)) {
             state.phase = Phase::Shutdown;
         }
         drop(state);
@@ -281,10 +282,10 @@ impl Shared {
         self.wake.notify_all();
     }
 
-    fn check_phase(&self, phase: Phase) -> Result<(), WalError> {
+    fn check_phase(&self, phase: &Phase) -> Result<(), WalError> {
         match phase {
             Phase::Unreset | Phase::Open => Ok(()),
-            Phase::Failed => Err(failed()),
+            Phase::Failed(cause) => Err(WalError::Failed(cause.clone())),
             Phase::Shutdown => Err(WalError::Shutdown),
         }
     }
@@ -309,7 +310,7 @@ impl Shared {
 
     fn place(&self, pending: PendingRecord) -> Result<(), WalError> {
         let mut state = self.state();
-        self.check_phase(state.phase)?;
+        self.check_phase(&state.phase)?;
         if state.phase == Phase::Unreset {
             return Err(WalError::NotInitialized);
         }
@@ -361,7 +362,7 @@ impl Shared {
     fn next_write(&self) -> Option<Write> {
         let mut state = self.state();
         loop {
-            if state.phase == Phase::Failed {
+            if matches!(state.phase, Phase::Failed(_)) {
                 return None;
             }
 
@@ -422,12 +423,16 @@ impl Shared {
         let written = self
             .ring
             .write(self.device.as_ref(), sealed.offset, &buffer);
-        if written.is_err() {
+        if let Err(error) = written {
             let acks = sealed.records.into_iter().map(|pending| pending.ack);
-            self.fail(Waiters {
+            let waiting = Waiters {
                 acks: acks.collect(),
                 completions: Vec::new(),
-            });
+            };
+            self.fail(
+                waiting,
+                format!("writing at offset {}: {error}", sealed.offset),
+            );
             return;
         }
 
@@ -530,11 +535,12 @@ impl Shared {
         completions: impl Iterator<Item = Completion>,
         written: io::Result<()>,
     ) {
-        if written.is_err() {
-            self.fail(Waiters {
+        if let Err(error) = written {
+            let waiting = Waiters {
                 acks: Vec::new(),
                 completions: completions.collect(),
-            });
+            };
+            self.fail(waiting, format!("writing the header: {error}"));
             return;
         }
 
@@ -543,20 +549,21 @@ impl Shared {
         }
     }
 
-    fn fail(&self, waiting: Waiters) {
-        let queued = self.state().fail();
+    fn fail(&self, waiting: Waiters, cause: String) {
+        tracing::error!(%cause, "disk WAL failed");
+        let queued = self.state().fail(cause.clone());
 
         for ack in waiting.acks.into_iter().chain(queued.acks) {
-            let _ = ack.send(Err(failed()));
+            let _ = ack.send(Err(WalError::Failed(cause.clone())));
         }
         for completion in waiting.completions.into_iter().chain(queued.completions) {
-            let _ = completion.send(Err(failed()));
+            let _ = completion.send(Err(WalError::Failed(cause.clone())));
         }
     }
 }
 
-fn failed() -> WalError {
-    WalError::Failed("a device write failed or the writer thread stopped".into())
+fn stopped() -> WalError {
+    WalError::Failed("the writer thread stopped".into())
 }
 
 #[cfg(test)]
@@ -1133,10 +1140,13 @@ mod tests {
 
         let failed = append(&log, record(1, 1, 100)).err().unwrap();
 
-        assert!(matches!(failed, WalError::Failed(_)));
+        let WalError::Failed(cause) = &failed else {
+            panic!("expected a failed WAL, got {failed:?}");
+        };
+        assert!(cause.starts_with("writing at offset"), "{cause}");
         assert!(matches!(
             log.writer.submit(record(1, 2, 100)),
-            Err(WalError::Failed(_))
+            Err(WalError::Failed(later)) if &later == cause
         ));
         assert!(matches!(
             block_on(log.writer.trim(0)),
