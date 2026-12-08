@@ -366,11 +366,11 @@ mod tests {
     use futures::StreamExt;
 
     use crate::testing::{
-        NODE, PATH, base_offsets, device, drain, garbage, host, record, stored_header,
+        FaultyDevice, NODE, PATH, base_offsets, device, drain, garbage, host, record, stored_header,
     };
 
     use super::super::device::BLOCK_SIZE;
-    use super::super::memory::{MemoryDevice, MemoryHost};
+    use super::super::memory::MemoryHost;
     use super::super::ring::RING_START;
     use super::*;
 
@@ -384,7 +384,7 @@ mod tests {
         }
     }
 
-    fn service(device: &Arc<MemoryDevice>, config: DiskWalConfig) -> DiskWalService {
+    fn service(device: &Arc<FaultyDevice>, config: DiskWalConfig) -> DiskWalService {
         DiskWalService::new(device.clone(), config)
     }
 
@@ -402,7 +402,7 @@ mod tests {
         }
     }
 
-    fn owner(device: &Arc<MemoryDevice>, epoch: u64) -> DiskWalService {
+    fn owner(device: &Arc<FaultyDevice>, epoch: u64) -> DiskWalService {
         service(device, config(epoch))
     }
 
@@ -421,14 +421,14 @@ mod tests {
         }
     }
 
-    async fn reset_owner(device: &Arc<MemoryDevice>, epoch: u64) -> (DiskWalService, Vec<u64>) {
+    async fn reset_owner(device: &Arc<FaultyDevice>, epoch: u64) -> (DiskWalService, Vec<u64>) {
         let wal = owner(device, epoch);
         let recovered = format_and_reset(&wal).await;
 
         (wal, recovered)
     }
 
-    async fn write_records(device: &Arc<MemoryDevice>, epoch: u64, count: u64) {
+    async fn write_records(device: &Arc<FaultyDevice>, epoch: u64, count: u64) {
         let (wal, _) = reset_owner(device, epoch).await;
         append_records(&wal, count).await;
         wal.shutdown_gracefully().await;
@@ -723,7 +723,7 @@ mod tests {
         assert!(matches!(wal.get(between).await, Err(WalError::Refused(_))));
     }
 
-    async fn opened_and_reset(device: &Arc<MemoryDevice>, epoch: u64) -> Result<(), WalError> {
+    async fn opened_and_reset(device: &Arc<FaultyDevice>, epoch: u64) -> Result<(), WalError> {
         let wal = owner(device, epoch);
         wal.start().await?;
         wal.recover().collect::<Vec<_>>().await;
@@ -738,11 +738,11 @@ mod tests {
 
         for write in 0..3 {
             for landed in [vec![], vec![0]] {
-                let crashing = Arc::new(MemoryDevice::from_bytes(written_to.bytes()));
+                let crashing = Arc::new(FaultyDevice::from_bytes(written_to.bytes()));
                 crashing.crash_at(write, landed.clone());
                 let reset = opened_and_reset(&crashing, 2).await;
 
-                let after = Arc::new(MemoryDevice::from_bytes(crashing.bytes()));
+                let after = Arc::new(FaultyDevice::from_bytes(crashing.bytes()));
                 let wal = owner(&after, 3);
                 wal.start().await.unwrap();
                 let recovered = base_offsets(&drain(&wal).await);
@@ -766,7 +766,7 @@ mod tests {
                 crashing.crash_at(write, landed.clone());
                 let crashed = owner(&crashing, 1).format().await;
 
-                let after = Arc::new(MemoryDevice::from_bytes(crashing.bytes()));
+                let after = Arc::new(FaultyDevice::from_bytes(crashing.bytes()));
                 let wal = owner(&after, 1);
                 wal.format().await.unwrap();
                 wal.start().await.unwrap();

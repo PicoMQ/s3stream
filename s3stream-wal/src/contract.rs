@@ -5,10 +5,10 @@ use async_trait::async_trait;
 
 use s3stream_object::MemoryObjectStorage;
 
-use crate::disk::{DiskWalConfig, DiskWalService, MemoryDevice};
+use crate::disk::{DiskWalConfig, DiskWalService};
 use crate::memory::MemoryWriteAheadLog;
 use crate::object::{ObjectWalConfig, ObjectWalService};
-use crate::testing::{base_offsets, device, drain, record};
+use crate::testing::{FaultyDevice, base_offsets, device, drain, record};
 use crate::{AppendResult, RecoverResult, WriteAheadLog};
 
 #[async_trait]
@@ -43,7 +43,7 @@ impl Backing for Object {
     }
 }
 
-struct Disk(Arc<MemoryDevice>);
+struct Disk(Arc<FaultyDevice>);
 
 #[async_trait]
 impl Backing for Disk {

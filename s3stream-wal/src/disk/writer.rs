@@ -580,11 +580,11 @@ mod tests {
 
     use crate::RecoverResult;
     use crate::testing::{
-        BULK_HEADER, NODE, START, base_offsets, device, record, reopened, scan, stored_header,
+        BULK_HEADER, FaultyDevice, NODE, START, base_offsets, device, record, reopened, scan,
+        stored_header,
     };
 
     use super::super::device::BLOCK_SIZE;
-    use super::super::memory::MemoryDevice;
     use super::super::ring::RING_START;
     use super::*;
 
@@ -596,7 +596,7 @@ mod tests {
     }
 
     struct HeldDevice {
-        inner: Arc<MemoryDevice>,
+        inner: Arc<FaultyDevice>,
         writes: Mutex<HeldWrites>,
         changed: Condvar,
     }
@@ -1285,7 +1285,7 @@ mod tests {
         let mut bytes = second.bytes();
         bytes[position..position + BLOCK_SIZE as usize].copy_from_slice(&stale);
 
-        let third = open(Arc::new(MemoryDevice::from_bytes(bytes)), 3);
+        let third = open(Arc::new(FaultyDevice::from_bytes(bytes)), 3);
 
         assert_eq!(
             ring.position(fresh.record_offset.offset - BULK_HEADER) as usize,
@@ -1323,7 +1323,7 @@ mod tests {
         let another = left_at + 2 * ring.size();
 
         let again = open_with(
-            Arc::new(MemoryDevice::from_bytes(bytes)),
+            Arc::new(FaultyDevice::from_bytes(bytes)),
             another,
             config(2),
         );
@@ -1532,7 +1532,7 @@ mod tests {
     }
 
     fn run_epoch(
-        device: &Arc<MemoryDevice>,
+        device: &Arc<FaultyDevice>,
         epoch: u64,
         ops: Vec<Op>,
         model: &mut Model,
@@ -1568,7 +1568,7 @@ mod tests {
         let mut model = Model::default();
 
         for (number, epoch) in epochs.into_iter().enumerate() {
-            let device = Arc::new(MemoryDevice::from_bytes(bytes));
+            let device = Arc::new(FaultyDevice::from_bytes(bytes));
             device.crash_at(epoch.write_index, epoch.landed);
 
             run_epoch(&device, number as u64 + 1, epoch.ops, &mut model)?;
@@ -1576,7 +1576,7 @@ mod tests {
             bytes = device.bytes();
         }
 
-        let device = Arc::new(MemoryDevice::from_bytes(bytes));
+        let device = Arc::new(FaultyDevice::from_bytes(bytes));
         let header = open_header(device.as_ref(), 99, START).unwrap();
         let (recovered, _) = scan(device, header).unwrap();
         model.check(&recovered)
