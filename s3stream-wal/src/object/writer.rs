@@ -999,6 +999,7 @@ mod tests {
             puts: Mutex::new(Vec::new()),
         });
         let mut config = ObjectWalConfig::defaults();
+        config.namespace = crate::testing::JAVA_NAMESPACE.to_owned();
         config.cluster_id = manifest["cluster_id"].as_str().unwrap().to_string();
         config.node_id = manifest["node_id"].as_u64().unwrap() as u32;
         config.epoch = manifest["epoch"].as_u64().unwrap();
