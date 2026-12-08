@@ -34,6 +34,8 @@ use crate::storage::{ReadDataBlock, Storage};
 
 pub use crate::failover::{LogStorageFailureHandler, StorageFailureHandler};
 
+const SHUT_DOWN: &str = "S3Storage is shutdown";
+
 /// Configuration for the storage pipeline (subset of the facade `Config` it consumes).
 #[derive(Debug, Clone)]
 pub struct S3StorageConfig {
@@ -463,7 +465,7 @@ impl Storage for S3Storage {
     async fn shutdown(&self) {
         let inner = &self.inner;
         inner.shutdown.store(true, Ordering::Release);
-        inner.reject_backoff("S3Storage is shutdown");
+        inner.reject_backoff(SHUT_DOWN);
         inner.delay_trim_close().await;
         inner.wal.shutdown_gracefully().await;
         for handle in inner
@@ -556,6 +558,12 @@ impl StorageInner {
             let _ = request
                 .ack
                 .send(Err(StreamError::Unexpected(reason.clone())));
+            return false;
+        }
+        if self.shutdown.load(Ordering::Acquire) {
+            let _ = request
+                .ack
+                .send(Err(StreamError::Unexpected(SHUT_DOWN.into())));
             return false;
         }
         if !self.backoff.lock().expect("backoff poisoned").is_empty() {
@@ -986,9 +994,11 @@ async fn prepare_worker(
             task.prepare(&*inner.object_manager).await
         };
         if let Err(e) = prepare_result {
-            tracing::error!(error = %e, "unexpected exception when prepare stream set object");
-            context.cf.complete(Err(e.to_string()));
-            context.trim_cf.complete(Err("prepare failed".into()));
+            let reason = e.to_string();
+            tracing::error!(%reason, "[FATAL] prepare stream set object failed; poisoning commit pipeline");
+            let _ = inner.poisoned.set(reason.clone());
+            context.cf.complete(Err(reason.clone()));
+            context.trim_cf.complete(Err(reason));
             inner.remove_inflight(&context);
             continue;
         }
@@ -1249,19 +1259,31 @@ mod tests {
         h.storage.shutdown().await;
     }
 
-    struct FailingObjects(Arc<MemoryMetadataManager>);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        Prepare,
+        Commit,
+    }
+
+    struct FailingObjects(Arc<MemoryMetadataManager>, Step);
 
     #[async_trait]
     impl ObjectManager for FailingObjects {
         async fn prepare_object(&self, count: usize, ttl_ms: u64) -> Result<u64, StreamError> {
+            if self.1 == Step::Prepare {
+                return Err(StreamError::Unexpected("the prepare failed".into()));
+            }
             self.0.prepare_object(count, ttl_ms).await
         }
 
         async fn commit_stream_set_object(
             &self,
-            _request: crate::manager::CommitStreamSetObjectRequest,
+            request: crate::manager::CommitStreamSetObjectRequest,
         ) -> Result<crate::manager::CommitStreamSetObjectResponse, StreamError> {
-            Err(StreamError::Unexpected("the commit failed".into()))
+            if self.1 == Step::Commit {
+                return Err(StreamError::Unexpected("the commit failed".into()));
+            }
+            self.0.commit_stream_set_object(request).await
         }
 
         async fn compact_stream_object(
@@ -1309,7 +1331,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_commit_refuses_later_appends() {
         let manager = MemoryMetadataManager::new();
-        let failing = Arc::new(FailingObjects(manager.clone()));
+        let failing = Arc::new(FailingObjects(manager.clone(), Step::Commit));
         let h = harness_with(S3StorageConfig::test_defaults(), manager, failing);
         h.storage.startup().await.unwrap();
         let stream = open_stream(&h.manager).await;
@@ -1330,12 +1352,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_prepare_refuses_later_appends() {
+        let manager = MemoryMetadataManager::new();
+        let failing = Arc::new(FailingObjects(manager.clone(), Step::Prepare));
+        let h = harness_with(S3StorageConfig::test_defaults(), manager, failing);
+        h.storage.startup().await.unwrap();
+        let stream = open_stream(&h.manager).await;
+        h.storage
+            .append(AppendContext::default(), record(stream, 0, 1, &[0; 16]))
+            .await
+            .unwrap();
+
+        let upload = h.storage.force_upload(MATCH_ALL_STREAMS).await;
+        let late = h
+            .storage
+            .append(AppendContext::default(), record(stream, 1, 1, &[1; 16]))
+            .await;
+
+        assert!(upload.is_err());
+        assert!(late.unwrap_err().to_string().contains("the prepare failed"));
+        h.storage.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_storage_that_is_shut_down_refuses_appends() {
+        let h = harness(S3StorageConfig::test_defaults());
+        h.storage.startup().await.unwrap();
+        let stream = open_stream(&h.manager).await;
+        h.storage.shutdown().await;
+
+        let late = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.storage
+                .append(AppendContext::default(), record(stream, 0, 1, &[0; 16])),
+        )
+        .await;
+
+        assert!(matches!(late, Ok(Err(_))), "{late:?}");
+    }
+
+    #[tokio::test]
     async fn a_failed_commit_fails_the_appends_waiting_for_cache_space() {
         let mut config = S3StorageConfig::test_defaults();
         config.wal_cache_size = 32 * 1024;
         config.wal_upload_threshold = 8 * 1024;
         let manager = MemoryMetadataManager::new();
-        let failing = Arc::new(FailingObjects(manager.clone()));
+        let failing = Arc::new(FailingObjects(manager.clone(), Step::Commit));
         let h = harness_with(config, manager, failing);
         h.storage.startup().await.unwrap();
         let stream = open_stream(&h.manager).await;
