@@ -188,6 +188,10 @@ impl DiskWalWriter {
         .await
     }
 
+    pub fn header(&self) -> DeviceHeader {
+        self.shared.state().header
+    }
+
     pub fn confirm_offset(&self) -> RecordOffset {
         RecordOffset {
             epoch: self.shared.config.epoch,

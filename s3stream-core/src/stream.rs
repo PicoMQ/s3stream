@@ -73,6 +73,10 @@ impl ConfirmOffset {
     }
 
     fn complete(&self, start: u64, end: u64) {
+        if start == end {
+            return;
+        }
+
         let mut completed = self.completed();
         if start != self.load() {
             completed.insert(start, end);
@@ -1148,6 +1152,24 @@ mod tests {
         assert_eq!(after_first, 2);
         assert_eq!(s.confirm_offset(), 6);
         assert!(s.confirmed(6).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_empty_append_does_not_hide_the_append_after_it() {
+        let storage = ManualStorage::new();
+        let s = manual_stream(&storage);
+        let first = submit(&s, 2);
+        let empty = submit(&s, 0);
+        let last = submit(&s, 2);
+
+        storage.finish(2, Ok(()));
+        last.durable().await.unwrap();
+        storage.finish(1, Ok(()));
+        empty.durable().await.unwrap();
+        storage.finish(0, Ok(()));
+        first.durable().await.unwrap();
+
+        assert_eq!(s.confirm_offset(), 4);
     }
 
     #[tokio::test]
