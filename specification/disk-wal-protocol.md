@@ -163,6 +163,8 @@ instance because the listener panicked, fails the WAL the same way.
 ## Trim
 
 - `trim(offset)` releases every record at or below `offset`.
+- An `offset` at or past the end of the log is taken as one below the end, so a trim
+  never covers an offset that is not written yet.
 - A trim at or below the current `trimOffset` writes nothing. It completes when a header
   covering it is durable.
 - Otherwise the owner sets `trimOffset` to `offset` and `startOffset` to the boundary of

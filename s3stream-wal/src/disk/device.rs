@@ -74,7 +74,7 @@ pub fn check_range(size: u64, position: u64, length: u64) -> io::Result<()> {
             format!("length {length} is not whole blocks"),
         ));
     }
-    if position + length > size {
+    if position.checked_add(length).is_none_or(|end| end > size) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{length} bytes at position {position} exceed the device size {size}"),
@@ -114,5 +114,14 @@ mod tests {
 
         assert_eq!(buffer[BLOCK_SIZE as usize], 5);
         assert_eq!(buffer.iter().filter(|byte| **byte != 0).count(), 1);
+    }
+
+    #[test]
+    fn check_range_rejects_overflowing_end() {
+        let position = u64::MAX - BLOCK_SIZE + 1;
+        let aligned = floor_align(position);
+
+        let error = check_range(16 * BLOCK_SIZE, aligned, 2 * BLOCK_SIZE).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -137,7 +137,7 @@ impl DeviceHeader {
     }
 }
 
-pub fn cluster(cluster_id: &str) -> u64 {
+pub fn cluster_hash(cluster_id: &str) -> u64 {
     let digest = Md5::digest(cluster_id.as_bytes());
     let mut first = [0u8; 8];
     first.copy_from_slice(&digest[..8]);
@@ -158,7 +158,7 @@ mod tests {
     fn header() -> DeviceHeader {
         DeviceHeader {
             sequence: 9,
-            cluster: cluster("cluster"),
+            cluster: cluster_hash("cluster"),
             node_id: 3,
             epoch: 7,
             capacity: 1 << 30,
@@ -301,9 +301,9 @@ mod tests {
 
     #[test]
     fn the_cluster_field_is_the_first_eight_md5_bytes() {
-        assert_eq!(cluster("cluster"), cluster("cluster"));
-        assert_ne!(cluster("cluster"), cluster("other"));
-        assert_eq!(cluster(""), 0xD41D_8CD9_8F00_B204);
+        assert_eq!(cluster_hash("cluster"), cluster_hash("cluster"));
+        assert_ne!(cluster_hash("cluster"), cluster_hash("other"));
+        assert_eq!(cluster_hash(""), 0xD41D_8CD9_8F00_B204);
     }
 
     proptest! {

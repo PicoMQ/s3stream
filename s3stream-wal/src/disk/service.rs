@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use s3stream_codec::StreamRecordBatch;
 
@@ -28,6 +28,7 @@ use super::writer::DiskWalWriter;
 pub struct DiskWalService {
     device: Arc<dyn Device>,
     config: DiskWalConfig,
+    starting: Mutex<()>,
     opened: OnceLock<Opened>,
     listener: Arc<RwLock<Option<AppendListener>>>,
 }
@@ -42,6 +43,7 @@ impl DiskWalService {
         Self {
             device,
             config,
+            starting: Mutex::new(()),
             opened: OnceLock::new(),
             listener: Arc::new(RwLock::new(None)),
         }
@@ -139,7 +141,7 @@ impl DiskWalService {
     }
 
     fn cluster(&self) -> u64 {
-        header::cluster(&self.config.cluster_id)
+        header::cluster_hash(&self.config.cluster_id)
     }
 
     async fn load_header(&self) -> Result<Option<DeviceHeader>, WalError> {
@@ -186,13 +188,14 @@ impl DiskWalService {
 #[async_trait]
 impl WriteAheadLog for DiskWalService {
     async fn start(&self) -> Result<(), WalError> {
-        let started = || WalError::Refused("the WAL was already started".into());
+        let already_started = || WalError::Refused("the WAL was already started".into());
+        let _starting = self.starting.lock().await;
         if self.opened.get().is_some() {
-            return Err(started());
+            return Err(already_started());
         }
         let opened = self.open_log().await?;
 
-        self.opened.set(opened).map_err(|_| started())
+        self.opened.set(opened).map_err(|_| already_started())
     }
 
     async fn shutdown_gracefully(&self) {
@@ -225,9 +228,10 @@ impl WriteAheadLog for DiskWalService {
     async fn get(&self, offset: RecordOffset) -> Result<StreamRecordBatch, WalError> {
         let opened = self.opened()?;
         let missing = || WalError::Refused(format!("no record at offset {}", offset.offset));
+        let end = offset.offset.checked_add(1).ok_or_else(missing)?;
         let indexed = opened
             .writer
-            .bulks_between(offset.offset, offset.offset + 1)
+            .bulks_between(offset.offset, end)
             .into_iter()
             .next()
             .ok_or_else(missing)?;

@@ -116,7 +116,7 @@ impl Host for MemoryHost {
         Ok(Arc::new(ExclusiveDevice {
             device,
             process: self.process.clone(),
-            opened_after: self.process.exits.load(Ordering::SeqCst),
+            process_generation: self.process.exits.load(Ordering::SeqCst),
             path: path.to_owned(),
         }))
     }
@@ -135,13 +135,13 @@ impl Host for MemoryHost {
 struct ExclusiveDevice {
     device: Arc<dyn Device>,
     process: Arc<Process>,
-    opened_after: u64,
+    process_generation: u64,
     path: PathBuf,
 }
 
 impl ExclusiveDevice {
     fn check_open(&self) -> io::Result<()> {
-        if self.process.exits.load(Ordering::SeqCst) != self.opened_after {
+        if self.process.exits.load(Ordering::SeqCst) != self.process_generation {
             return Err(io::Error::other(
                 "the process that opened the device has exited",
             ));
