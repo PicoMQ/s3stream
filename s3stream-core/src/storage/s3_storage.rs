@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -152,6 +152,7 @@ struct StorageInner {
     inflight_trims: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     max_data_write_rate: Mutex<f64>,
     shutdown: AtomicBool,
+    poisoned: OnceLock<String>,
     background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -256,6 +257,7 @@ impl S3Storage {
                 inflight_trims: Mutex::new(Vec::new()),
                 max_data_write_rate: Mutex::new(0.0),
                 shutdown: AtomicBool::new(false),
+                poisoned: OnceLock::new(),
                 background: Mutex::new(Vec::new()),
             }
         });
@@ -461,15 +463,7 @@ impl Storage for S3Storage {
     async fn shutdown(&self) {
         let inner = &self.inner;
         inner.shutdown.store(true, Ordering::Release);
-        let drained: Vec<WalWriteRequest> = {
-            let mut backoff = inner.backoff.lock().expect("backoff poisoned");
-            backoff.drain(..).collect()
-        };
-        for request in drained {
-            let _ = request
-                .ack
-                .send(Err(StreamError::Unexpected("S3Storage is shutdown".into())));
-        }
+        inner.reject_backoff("S3Storage is shutdown");
         inner.delay_trim_close().await;
         inner.wal.shutdown_gracefully().await;
         for handle in inner
@@ -558,6 +552,12 @@ impl StorageInner {
     /// Admit a fresh append. Returns true when the request was parked in the
     /// backoff queue instead of reaching the WAL.
     fn append0(self: &Arc<Self>, request: WalWriteRequest) -> bool {
+        if let Some(reason) = self.poisoned.get() {
+            let _ = request
+                .ack
+                .send(Err(StreamError::Unexpected(reason.clone())));
+            return false;
+        }
         if !self.backoff.lock().expect("backoff poisoned").is_empty() {
             // Queue behind earlier waiting appends to keep stream order.
             self.backoff
@@ -612,6 +612,10 @@ impl StorageInner {
     /// the request on failed admission and let fresh appends overtake an
     /// empty-looking queue, leaving offset holes.
     fn try_drain_backoff_records(self: &Arc<Self>) {
+        if let Some(reason) = self.poisoned.get() {
+            self.reject_backoff(reason);
+            return;
+        }
         loop {
             let record = {
                 let backoff = self.backoff.lock().expect("backoff poisoned");
@@ -641,6 +645,20 @@ impl StorageInner {
                 Err(WalError::OverCapacity { .. }) => unreachable!("handled above"),
                 Err(e) => self.fail_request(request.ack, e),
             }
+        }
+    }
+
+    fn reject_backoff(&self, reason: &str) {
+        let rejected: Vec<WalWriteRequest> = self
+            .backoff
+            .lock()
+            .expect("backoff poisoned")
+            .drain(..)
+            .collect();
+        for request in rejected {
+            let _ = request
+                .ack
+                .send(Err(StreamError::Unexpected(reason.to_owned())));
         }
     }
 
@@ -996,10 +1014,9 @@ async fn commit_worker(
     weak: Weak<StorageInner>,
     mut rx: mpsc::UnboundedReceiver<Arc<TaskContext>>,
 ) {
-    let mut poisoned: Option<String> = None;
     while let Some(context) = rx.recv().await {
         let Some(inner) = weak.upgrade() else { return };
-        if let Some(reason) = &poisoned {
+        if let Some(reason) = inner.poisoned.get() {
             context.cf.complete(Err(reason.clone()));
             context.trim_cf.complete(Err(reason.clone()));
             inner.remove_inflight(&context);
@@ -1031,10 +1048,10 @@ async fn commit_worker(
             }
             Err(reason) => {
                 tracing::error!(%reason, "[FATAL] commit stream set object failed; poisoning commit pipeline");
+                let _ = inner.poisoned.set(reason.clone());
                 context.cf.complete(Err(reason.clone()));
-                context.trim_cf.complete(Err(reason.clone()));
+                context.trim_cf.complete(Err(reason));
                 inner.remove_inflight(&context);
-                poisoned = Some(reason);
             }
         }
     }
@@ -1087,10 +1104,20 @@ mod tests {
 
     fn harness(config: S3StorageConfig) -> Harness {
         let manager = MemoryMetadataManager::new();
+        let objects = manager.clone() as Arc<dyn ObjectManager>;
+
+        harness_with(config, manager, objects)
+    }
+
+    fn harness_with(
+        config: S3StorageConfig,
+        manager: Arc<MemoryMetadataManager>,
+        objects: Arc<dyn ObjectManager>,
+    ) -> Harness {
         let object_storage = Arc::new(MemoryObjectStorage::new(0));
         let wal = Arc::new(MemoryWriteAheadLog::new(1, 1));
         let block_cache = Arc::new(DirectBlockCache::new(
-            manager.clone() as Arc<dyn ObjectManager>,
+            objects.clone(),
             object_storage.clone() as Arc<dyn ObjectStorage>,
         ));
         let storage = S3Storage::new(
@@ -1098,7 +1125,7 @@ mod tests {
             wal.clone() as Arc<dyn WriteAheadLog>,
             block_cache,
             object_storage.clone() as Arc<dyn ObjectStorage>,
-            manager.clone() as Arc<dyn ObjectManager>,
+            objects,
             manager.clone() as Arc<dyn StreamManager>,
             Arc::new(LogStorageFailureHandler),
             None,
@@ -1220,6 +1247,116 @@ mod tests {
             100
         );
         h.storage.shutdown().await;
+    }
+
+    struct FailingObjects(Arc<MemoryMetadataManager>);
+
+    #[async_trait]
+    impl ObjectManager for FailingObjects {
+        async fn prepare_object(&self, count: usize, ttl_ms: u64) -> Result<u64, StreamError> {
+            self.0.prepare_object(count, ttl_ms).await
+        }
+
+        async fn commit_stream_set_object(
+            &self,
+            _request: crate::manager::CommitStreamSetObjectRequest,
+        ) -> Result<crate::manager::CommitStreamSetObjectResponse, StreamError> {
+            Err(StreamError::Unexpected("the commit failed".into()))
+        }
+
+        async fn compact_stream_object(
+            &self,
+            request: crate::manager::CompactStreamObjectRequest,
+        ) -> Result<(), StreamError> {
+            self.0.compact_stream_object(request).await
+        }
+
+        async fn get_objects(
+            &self,
+            stream_id: u64,
+            start_offset: u64,
+            end_offset: u64,
+            limit: usize,
+        ) -> Result<Vec<s3stream_object::S3ObjectMetadata>, StreamError> {
+            self.0
+                .get_objects(stream_id, start_offset, end_offset, limit)
+                .await
+        }
+
+        async fn get_server_objects(
+            &self,
+        ) -> Result<Vec<s3stream_object::S3ObjectMetadata>, StreamError> {
+            self.0.get_server_objects().await
+        }
+
+        async fn get_stream_objects(
+            &self,
+            stream_id: u64,
+            start_offset: u64,
+            end_offset: u64,
+            limit: usize,
+        ) -> Result<Vec<s3stream_object::S3ObjectMetadata>, StreamError> {
+            self.0
+                .get_stream_objects(stream_id, start_offset, end_offset, limit)
+                .await
+        }
+
+        async fn is_object_exist(&self, object_id: u64) -> Result<bool, StreamError> {
+            self.0.is_object_exist(object_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_refuses_later_appends() {
+        let manager = MemoryMetadataManager::new();
+        let failing = Arc::new(FailingObjects(manager.clone()));
+        let h = harness_with(S3StorageConfig::test_defaults(), manager, failing);
+        h.storage.startup().await.unwrap();
+        let stream = open_stream(&h.manager).await;
+        h.storage
+            .append(AppendContext::default(), record(stream, 0, 1, &[0; 16]))
+            .await
+            .unwrap();
+
+        let upload = h.storage.force_upload(MATCH_ALL_STREAMS).await;
+        let late = h
+            .storage
+            .append(AppendContext::default(), record(stream, 1, 1, &[1; 16]))
+            .await;
+
+        assert!(upload.is_err());
+        assert!(late.unwrap_err().to_string().contains("the commit failed"));
+        h.storage.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_fails_the_appends_waiting_for_cache_space() {
+        let mut config = S3StorageConfig::test_defaults();
+        config.wal_cache_size = 32 * 1024;
+        config.wal_upload_threshold = 8 * 1024;
+        let manager = MemoryMetadataManager::new();
+        let failing = Arc::new(FailingObjects(manager.clone()));
+        let h = harness_with(config, manager, failing);
+        h.storage.startup().await.unwrap();
+        let stream = open_stream(&h.manager).await;
+
+        let pending: Vec<_> = (0..100u64)
+            .map(|i| {
+                h.storage.submit(
+                    AppendContext::default(),
+                    record(stream, i, 1, &[i as u8; 2048]),
+                )
+            })
+            .collect();
+        let settled =
+            tokio::time::timeout(Duration::from_secs(10), futures::future::join_all(pending))
+                .await
+                .expect("appends waited for cache space that never frees");
+
+        assert!(settled.iter().any(Result::is_err));
+        tokio::time::timeout(Duration::from_secs(10), h.storage.shutdown())
+            .await
+            .expect("shutdown hung");
     }
 
     /// Recovery filters records below the committed end offset and uploads the rest.

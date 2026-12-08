@@ -3,7 +3,6 @@
 //! Specification: `specification/wal-protocol.md`.
 
 pub mod config;
-pub mod header;
 pub mod keys;
 pub mod recover;
 pub mod reservation;
@@ -11,7 +10,6 @@ pub mod service;
 pub mod writer;
 
 pub use config::ObjectWalConfig;
-pub use header::WalObjectHeader;
 pub use keys::{
     DATA_FILE_ALIGN_SIZE, TRIM_RECORD_SENTINEL, WalObject, ceil_align_offset, floor_align_offset,
     gen_object_path_v1, node_prefix, parse_wal_objects, skip_overlap_objects,

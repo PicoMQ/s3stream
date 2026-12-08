@@ -78,45 +78,23 @@ impl ObjectWalConfig {
         let mut config = Self::defaults();
         config.uri = uri.to_string();
         config.bucket_id = parsed.id;
-        if let Some(v) = parsed
-            .extension_str("batchInterval")
-            .and_then(numeric::<u64>)
-        {
+        if let Some(v) = parsed.extension_number::<u64>("batchInterval") {
             config.batch_interval = Duration::from_millis(v);
         }
-        if let Some(v) = parsed
-            .extension_str("maxBytesInBatch")
-            .and_then(numeric::<u64>)
-        {
+        if let Some(v) = parsed.extension_number::<u64>("maxBytesInBatch") {
             config.max_bytes_in_batch = v;
         }
-        if let Some(v) = parsed
-            .extension_str("maxUnflushedBytes")
-            .and_then(numeric::<u64>)
-        {
+        if let Some(v) = parsed.extension_number::<u64>("maxUnflushedBytes") {
             config.max_unflushed_bytes = v;
         }
-        if let Some(v) = parsed
-            .extension_str("maxInflightUploadCount")
-            .and_then(numeric::<usize>)
-        {
+        if let Some(v) = parsed.extension_number::<usize>("maxInflightUploadCount") {
             config.max_inflight_upload_count = v.max(1);
         }
-        if let Some(v) = parsed
-            .extension_str("readaheadDataSize")
-            .and_then(numeric::<u64>)
-        {
+        if let Some(v) = parsed.extension_number::<u64>("readaheadDataSize") {
             config.readahead_data_size = v.max(1);
         }
         Ok(config)
     }
-}
-
-fn numeric<T: std::str::FromStr>(s: &str) -> Option<T> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
 }
 
 #[cfg(test)]

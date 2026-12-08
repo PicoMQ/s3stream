@@ -21,8 +21,14 @@ pub enum WalError {
     #[error("recovery: {0}")]
     Recovery(String),
 
+    #[error("refused: {0}")]
+    Refused(String),
+
     #[error("WAL shut down")]
     Shutdown,
+
+    #[error("failed: {0}")]
+    Failed(String),
 
     #[error("unmarshal: {0}")]
     Unmarshal(#[from] s3stream_codec::CodecError),

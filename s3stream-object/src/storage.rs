@@ -224,6 +224,13 @@ impl IdUri {
             .map(|(_, v)| v.as_str())
     }
 
+    pub fn extension_number<T: std::str::FromStr>(&self, key: &str) -> Option<T> {
+        let value = self.extension_str(key)?;
+        let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+
+        digits.then(|| value.parse().ok()).flatten()
+    }
+
     pub fn extension_bool(&self, key: &str, default: bool) -> bool {
         self.extension_str(key)
             .map(|v| v.eq_ignore_ascii_case("true"))
@@ -254,7 +261,9 @@ impl ObjectStoreAdapter {
     /// Supported protocols:
     /// - `s3`: AWS S3 or compatible. Honors `region`, `endpoint`, `pathStyle`,
     ///   `s3Express` query builder chain).
-    /// - `file`: local filesystem rooted at the path (dev/test).
+    /// - `file`: local filesystem rooted at the path. A completed write has been
+    ///   synced to disk with its parent directory, so it survives a power loss.
+    ///   `fsync=false` skips that, for data that may be lost.
     /// - `mem`: in-memory backend (tests).
     pub fn from_bucket_uri(uri: &str) -> Result<Self, ObjectError> {
         let uri = IdUri::parse(uri)?;
@@ -262,7 +271,8 @@ impl ObjectStoreAdapter {
             "s3" => std::sync::Arc::new(s3_builder(&uri).build().map_err(ObjectError::Backend)?),
             "file" => std::sync::Arc::new(
                 object_store::local::LocalFileSystem::new_with_prefix(&uri.path)
-                    .map_err(ObjectError::Backend)?,
+                    .map_err(ObjectError::Backend)?
+                    .with_fsync(fsync_enabled(&uri)?),
             ),
             "mem" => std::sync::Arc::new(object_store::memory::InMemory::new()),
             other => {
@@ -283,6 +293,16 @@ impl ObjectStoreAdapter {
 
     pub fn object_store(&self) -> std::sync::Arc<dyn object_store::ObjectStore> {
         self.inner.clone()
+    }
+}
+
+fn fsync_enabled(uri: &IdUri) -> Result<bool, ObjectError> {
+    match uri.extension_str("fsync") {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(ObjectError::InvalidFormat {
+            reason: format!("fsync must be true or false, not {other}"),
+        }),
     }
 }
 
@@ -586,6 +606,47 @@ mod tests {
         assert_eq!(adapter.bucket_id(), 3);
         adapter.readiness_check().await.unwrap();
         contract(&adapter).await;
+    }
+
+    #[test]
+    fn a_numeric_parameter_parses_only_from_digits() {
+        let uri = IdUri::parse("1@file:///tmp/bucket?size=4096&unit=8g&empty=&sign=-1").unwrap();
+
+        assert_eq!(uri.extension_number::<u64>("size"), Some(4096));
+        assert_eq!(uri.extension_number::<u64>("unit"), None);
+        assert_eq!(uri.extension_number::<u64>("empty"), None);
+        assert_eq!(uri.extension_number::<i64>("sign"), None);
+        assert_eq!(uri.extension_number::<u64>("absent"), None);
+    }
+
+    #[test]
+    fn fsync_is_on_for_a_file_bucket_unless_the_uri_turns_it_off() {
+        let fsync = |uri: &str| fsync_enabled(&IdUri::parse(uri).unwrap());
+
+        assert!(fsync("1@file:///tmp/bucket").unwrap());
+        assert!(fsync("1@file:///tmp/bucket?fsync=true").unwrap());
+        assert!(!fsync("1@file:///tmp/bucket?fsync=false").unwrap());
+        assert!(fsync("1@file:///tmp/bucket?fsync=no").is_err());
+        assert!(ObjectStoreAdapter::from_bucket_uri("1@file:///tmp?fsync=no").is_err());
+    }
+
+    #[tokio::test]
+    async fn file_adapter_contract_with_and_without_fsync() {
+        for fsync in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "s3stream-file-contract-{}-{fsync}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let adapter = ObjectStoreAdapter::from_bucket_uri(&format!(
+                "4@file://{}?fsync={fsync}",
+                dir.display()
+            ))
+            .unwrap();
+            assert_eq!(adapter.bucket_id(), 4);
+            contract(&adapter).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[tokio::test]

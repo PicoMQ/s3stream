@@ -7,7 +7,7 @@ use md5::{Digest, Md5};
 
 use s3stream_object::ObjectInfo;
 
-use super::header::{TRIM_OFFSET_NONE, calculate_end_offset_v0};
+use crate::bulk::{BULK_HEADER_SIZE_V0, TRIM_OFFSET_NONE};
 
 /// WAL data files align to 64 MiB boundaries.
 pub const DATA_FILE_ALIGN_SIZE: u64 = 64 * 1024 * 1024;
@@ -102,7 +102,8 @@ pub fn parse_wal_objects(objects: Vec<ObjectInfo>) -> Vec<WalObject> {
                     key: key.clone(),
                     epoch,
                     start_offset,
-                    end_offset: calculate_end_offset_v0(start_offset, object.size),
+                    end_offset: start_offset
+                        + object.size.checked_sub(BULK_HEADER_SIZE_V0 as u64)?,
                     size: object.size,
                 })
             }
@@ -156,8 +157,6 @@ pub fn ceil_align_offset(offset: u64) -> u64 {
     offset.div_ceil(DATA_FILE_ALIGN_SIZE) * DATA_FILE_ALIGN_SIZE
 }
 
-/// Latest trim offset semantics helper: `TRIM_OFFSET_NONE` (-1) means never trimmed.
-pub use super::header::TRIM_OFFSET_NONE as NO_TRIM_OFFSET;
 const _: () = assert!(TRIM_OFFSET_NONE == -1);
 
 #[cfg(test)]
@@ -227,6 +226,15 @@ mod tests {
                 case["path_v1"].as_str().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn a_v0_object_shorter_than_its_header_is_skipped() {
+        let prefix = node_prefix("c", 2, None);
+
+        let parsed = parse_wal_objects(vec![info(&format!("{prefix}5/wal/0"), 10)]);
+
+        assert!(parsed.is_empty());
     }
 
     #[test]

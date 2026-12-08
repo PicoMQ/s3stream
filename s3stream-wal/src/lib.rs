@@ -2,14 +2,21 @@
 //!
 //! Specification: `specification/wal-protocol.md`.
 //!
-//! The WAL is a per-node, single-writer, epoch-fenced durability buffer. v1 ships the
-//! object WAL (`object` module). The trait keeps the slot open for a block-device WAL.
-//! `memory` provides an in-process implementation for tests and emulation.
+//! The WAL is a per-node, single-writer, epoch-fenced durability buffer. `object` keeps
+//! it as objects in a bucket, `disk` keeps it on a device private to the node
+//! (`specification/disk-wal-protocol.md`), and `memory` is an in-process implementation
+//! for tests and emulation.
 
+pub(crate) mod bulk;
+#[cfg(test)]
+mod contract;
+pub mod disk;
 pub mod error;
 pub mod factory;
 pub mod memory;
 pub mod object;
+#[cfg(test)]
+mod testing;
 
 use std::pin::Pin;
 
@@ -72,7 +79,8 @@ pub struct RecoverResult {
 ///
 /// `ConfirmWAL#onAppend` run on the WAL's single callback thread in bulk-completion
 /// explicitly. Implementations call it from their ordered completion path *before*
-/// resolving the append future. Arguments: (record, record_offset, next_offset).
+/// resolving the append future, inside the Tokio runtime the WAL was started from, so
+/// the callback may spawn tasks. Arguments: (record, record_offset, next_offset).
 pub type AppendListener =
     std::sync::Arc<dyn Fn(&StreamRecordBatch, RecordOffset, RecordOffset) + Send + Sync>;
 
