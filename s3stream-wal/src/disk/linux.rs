@@ -18,12 +18,16 @@ pub struct RawDevice {
 impl RawDevice {
     pub fn open_exclusive(path: &Path) -> io::Result<Self> {
         let block_device = std::fs::metadata(path)?.file_type().is_block_device();
-        let exclusive = if block_device { libc::O_EXCL } else { 0 };
+        let exclusive = if block_device {
+            OFlags::EXCL
+        } else {
+            OFlags::empty()
+        };
 
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_DIRECT | libc::O_DSYNC | exclusive)
+            .custom_flags((OFlags::DIRECT | OFlags::DSYNC | exclusive).bits() as i32)
             .open(path)?;
         if !block_device {
             lock(&file)?;
