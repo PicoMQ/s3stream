@@ -555,18 +555,14 @@ impl StorageInner {
     /// backoff queue instead of reaching the WAL.
     fn append0(self: &Arc<Self>, request: WalWriteRequest) -> bool {
         let mut backoff = self.backoff.lock().expect("backoff poisoned");
-        if let Some(reason) = self.poisoned.get() {
+        let refused = self.poisoned.get().cloned().or_else(|| {
+            self.shutdown
+                .load(Ordering::Acquire)
+                .then(|| SHUT_DOWN.to_string())
+        });
+        if let Some(reason) = refused {
             drop(backoff);
-            let _ = request
-                .ack
-                .send(Err(StreamError::Unexpected(reason.clone())));
-            return false;
-        }
-        if self.shutdown.load(Ordering::Acquire) {
-            drop(backoff);
-            let _ = request
-                .ack
-                .send(Err(StreamError::Unexpected(SHUT_DOWN.into())));
+            let _ = request.ack.send(Err(StreamError::Unexpected(reason)));
             return false;
         }
         if !backoff.is_empty() {

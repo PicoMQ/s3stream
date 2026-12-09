@@ -18,7 +18,7 @@ use s3stream_codec::{
 };
 use s3stream_object::{ObjectError, ObjectStorage, ReadOptions, ThrottleStrategy};
 
-use crate::bulk::{BulkHeader, MAX_BULK_HEADER_SIZE, TRIM_OFFSET_NONE};
+use crate::bulk::{BULK_HEADER_SIZE_V1, BulkHeader, TRIM_OFFSET_NONE};
 use crate::{RecordOffset, RecoverResult, RecoverStream, WalError};
 
 use super::keys::{TRIM_RECORD_SENTINEL, WalObject, parse_wal_objects, skip_overlap_objects};
@@ -46,7 +46,7 @@ async fn get_trim_offset(
         throttle: ThrottleStrategy::Bypass,
         bucket_id: Some(object.bucket_id),
     };
-    let end = (MAX_BULK_HEADER_SIZE as u64).min(object.size);
+    let end = (BULK_HEADER_SIZE_V1 as u64).min(object.size);
     let buffer = storage
         .range_read(&options, &object.key, 0, Some(end))
         .await?;
