@@ -102,7 +102,10 @@ impl Completion {
             .wait_for(|value| value.is_some())
             .await
             .map_err(|_| StreamError::Unexpected("completion dropped".into()))?;
-        value.clone().unwrap().map_err(StreamError::Unexpected)
+        value
+            .clone()
+            .unwrap()
+            .map_err(|reason| StreamError::Stopped { reason })
     }
 }
 
@@ -227,7 +230,9 @@ impl S3Storage {
                     Box::pin(async move {
                         match weak.upgrade() {
                             Some(inner) => inner.lazy_upload(lazy).await,
-                            None => Err(StreamError::Unexpected("storage dropped".into())),
+                            None => Err(StreamError::Stopped {
+                                reason: "storage dropped".into(),
+                            }),
                         }
                     })
                         as futures::future::BoxFuture<'static, Result<(), StreamError>>
@@ -562,7 +567,7 @@ impl StorageInner {
         });
         if let Some(reason) = refused {
             drop(backoff);
-            let _ = request.ack.send(Err(StreamError::Unexpected(reason)));
+            let _ = request.ack.send(Err(StreamError::Stopped { reason }));
             return false;
         }
         if !backoff.is_empty() {
@@ -652,9 +657,9 @@ impl StorageInner {
             .drain(..)
             .collect();
         for request in rejected {
-            let _ = request
-                .ack
-                .send(Err(StreamError::Unexpected(reason.to_owned())));
+            let _ = request.ack.send(Err(StreamError::Stopped {
+                reason: reason.to_owned(),
+            }));
         }
     }
 
@@ -1371,8 +1376,14 @@ mod tests {
             .append(AppendContext::default(), record(stream, 1, 1, &[1; 16]))
             .await;
 
-        assert!(upload.is_err());
-        assert!(late.unwrap_err().to_string().contains("the commit failed"));
+        assert!(
+            matches!(upload, Err(StreamError::Stopped { .. })),
+            "{upload:?}"
+        );
+        assert!(
+            matches!(&late, Err(StreamError::Stopped { reason }) if reason.contains("the commit failed")),
+            "{late:?}"
+        );
         h.storage.shutdown().await;
     }
 
@@ -1397,8 +1408,14 @@ mod tests {
             .append(AppendContext::default(), record(stream, 1, 1, &[1; 16]))
             .await;
 
-        assert!(upload.is_err());
-        assert!(late.unwrap_err().to_string().contains("the prepare failed"));
+        assert!(
+            matches!(upload, Err(StreamError::Stopped { .. })),
+            "{upload:?}"
+        );
+        assert!(
+            matches!(&late, Err(StreamError::Stopped { reason }) if reason.contains("the prepare failed")),
+            "{late:?}"
+        );
         h.storage.shutdown().await;
     }
 
@@ -1416,7 +1433,10 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(late, Ok(Err(_))), "{late:?}");
+        assert!(
+            matches!(late, Ok(Err(StreamError::Stopped { .. }))),
+            "{late:?}"
+        );
     }
 
     #[tokio::test]
@@ -1446,7 +1466,11 @@ mod tests {
                 .await
                 .expect("appends waited for cache space that never frees");
 
-        assert!(settled.iter().any(Result::is_err));
+        assert!(
+            settled
+                .iter()
+                .any(|result| matches!(result, Err(StreamError::Stopped { .. })))
+        );
         tokio::time::timeout(Duration::from_secs(10), h.storage.shutdown())
             .await
             .expect("shutdown hung");
