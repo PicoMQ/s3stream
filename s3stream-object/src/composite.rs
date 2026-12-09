@@ -12,11 +12,12 @@ use std::sync::Arc;
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::sync::OnceCell;
 
+use s3stream_codec::{BLOCK_INDEX_SIZE, DataBlockIndex, FOOTER_SIZE, gen_object_key};
+
 use crate::error::ObjectError;
-use crate::index::{BLOCK_INDEX_SIZE, DataBlockIndex, FindIndexResult, IndexBlock};
-use crate::metadata::{S3ObjectMetadata, gen_object_key};
+use crate::index::{FindIndexResult, IndexBlock};
+use crate::metadata::S3ObjectMetadata;
 use crate::storage::{ObjectPath, ObjectStorage, ReadOptions, WriteOptions};
-use crate::writer::FOOTER_SIZE;
 
 pub const OBJECTS_BLOCK_MAGIC: u8 = 0x52;
 /// Layout: magic(1) + count(4).
@@ -333,9 +334,8 @@ mod tests {
     use super::*;
     use crate::memory::MemoryObjectStorage;
     use crate::metadata::{ObjectAttributes, S3ObjectType};
-    use crate::reader::decode_data_block;
     use crate::writer::ObjectWriter;
-    use s3stream_codec::StreamRecordBatch;
+    use s3stream_codec::{StreamRecordBatch, decode_data_block};
 
     fn record(stream_id: u64, base_offset: u64, payload: &[u8]) -> StreamRecordBatch {
         StreamRecordBatch::new(stream_id, 1, base_offset, 1, payload.to_vec().into())

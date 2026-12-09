@@ -66,10 +66,10 @@ binary-search entries -> range-GET data blocks.
 
 ## Object keys
 
-Source: `s3.metadata.ObjectUtils.genKey`: `md5hex-prefixed` namespaced keys of the form
-`{md5hex(objectId)[0..4]}/{namespace}/{objectId}` (verify exact slicing against Java when
-implementing `metadata.rs`; keep identical so mixed Java/Rust clusters address the same
-objects).
+Source: `s3.metadata.ObjectUtils.genKey`. Keys have the form
+`{reverse(hex8(objectId))}/{namespace}/{objectId}`, where `hex8` is lowercase hex padded
+to at least 8 digits and the whole hex string is reversed. The default namespace is
+`DEFAULT`. Pinned by `conformance/fixtures/keys/object_keys.json`.
 
 ## Composite objects
 

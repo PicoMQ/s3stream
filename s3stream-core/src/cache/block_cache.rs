@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use s3stream_object::{ObjectReader, ObjectStorage, decode_data_block};
+use s3stream_codec::decode_data_block;
+use s3stream_object::{ObjectError, ObjectReader, ObjectStorage};
 
 use crate::api::StreamError;
 use crate::api::results::CacheAccessType;
@@ -87,7 +88,7 @@ impl S3BlockCache for DirectBlockCache {
                     .await?;
                 for index in &find.blocks {
                     let block = reader.read_block(index).await?;
-                    for record in decode_data_block(&block)? {
+                    for record in decode_data_block(&block).map_err(ObjectError::from)? {
                         if record.stream_id() != stream_id || record.last_offset() <= next_start {
                             continue;
                         }

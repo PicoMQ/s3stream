@@ -5,16 +5,15 @@
 
 use std::sync::Arc;
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use tokio::sync::OnceCell;
 
-use s3stream_codec::StreamRecordBatch;
+use s3stream_codec::{BLOCK_INDEX_SIZE, DataBlockIndex, FOOTER_SIZE, Footer};
 
 use crate::error::ObjectError;
-use crate::index::{DataBlockIndex, FindIndexResult, IndexBlock};
+use crate::index::{FindIndexResult, IndexBlock};
 use crate::metadata::S3ObjectMetadata;
 use crate::storage::{ObjectStorage, ReadOptions, ThrottleStrategy};
-use crate::writer::{BLOCK_HEADER_SIZE, DATA_BLOCK_MAGIC, FOOTER_MAGIC, FOOTER_SIZE};
 
 /// Parsed footer + index of one object. Cheap to keep cached per object.
 #[derive(Debug, Clone)]
@@ -73,19 +72,9 @@ impl ObjectReader {
                         Some(object_size),
                     )
                     .await?;
-                if footer.len() != FOOTER_SIZE {
-                    return Err(ObjectError::InvalidFormat {
-                        reason: format!("footer read returned {} bytes", footer.len()),
-                    });
-                }
-                let magic = u64::from_be_bytes(footer[40..48].try_into().unwrap());
-                if magic != FOOTER_MAGIC {
-                    return Err(ObjectError::InvalidFormat {
-                        reason: format!("footer magic mismatch: {magic:#x}"),
-                    });
-                }
-                let index_position = u64::from_be_bytes(footer[0..8].try_into().unwrap());
-                let index_size = u32::from_be_bytes(footer[8..12].try_into().unwrap()) as u64;
+                let footer = Footer::decode(&footer)?;
+                let index_position = footer.index_position;
+                let index_size = u64::from(footer.index_size);
                 if index_position + index_size + FOOTER_SIZE as u64 != object_size {
                     return Err(ObjectError::InvalidFormat {
                         reason: format!(
@@ -161,7 +150,7 @@ impl ObjectReader {
     pub fn cached_index_bytes(&self) -> usize {
         self.info
             .get()
-            .map(|info| info.index_block.entries().len() * crate::index::BLOCK_INDEX_SIZE)
+            .map(|info| info.index_block.entries().len() * BLOCK_INDEX_SIZE)
             .unwrap_or(0)
     }
 
@@ -172,61 +161,14 @@ impl ObjectReader {
     }
 }
 
-/// Decode a fetched data block region into its records.
-///
-/// A fetched region may contain SEVERAL consecutive data blocks (each with
-/// its own header). Validate each header's magic and parse its
-/// `record_count` batches, zero-copy.
-pub fn decode_data_block(block: &Bytes) -> Result<Vec<StreamRecordBatch>, ObjectError> {
-    let mut records = Vec::new();
-    let mut buf = block.clone();
-    while !buf.is_empty() {
-        if buf.len() < BLOCK_HEADER_SIZE {
-            return Err(ObjectError::InvalidFormat {
-                reason: format!(
-                    "data block header needs {BLOCK_HEADER_SIZE} bytes, have {}",
-                    buf.len()
-                ),
-            });
-        }
-        let magic = buf[0];
-        if magic != DATA_BLOCK_MAGIC {
-            return Err(ObjectError::InvalidFormat {
-                reason: format!("data block magic mismatch: {magic:#x}"),
-            });
-        }
-        let record_count = u32::from_be_bytes(buf[2..6].try_into().unwrap()) as usize;
-        let data_length = u32::from_be_bytes(buf[6..10].try_into().unwrap()) as usize;
-        if buf.len() < BLOCK_HEADER_SIZE + data_length {
-            return Err(ObjectError::InvalidFormat {
-                reason: format!(
-                    "data block truncated: need {} bytes, have {}",
-                    BLOCK_HEADER_SIZE + data_length,
-                    buf.len()
-                ),
-            });
-        }
-        buf.advance(BLOCK_HEADER_SIZE);
-        let mut data = buf.split_to(data_length);
-        for _ in 0..record_count {
-            records.push(StreamRecordBatch::parse(&mut data)?);
-        }
-        if !data.is_empty() {
-            return Err(ObjectError::InvalidFormat {
-                reason: format!("{} trailing bytes after records in data block", data.len()),
-            });
-        }
-    }
-    Ok(records)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::memory::MemoryObjectStorage;
-    use crate::metadata::{NOOP_OFFSET, ObjectAttributes, S3ObjectType, gen_object_key};
+    use crate::metadata::{NOOP_OFFSET, ObjectAttributes, S3ObjectType};
     use crate::storage::{ObjectStorage, WriteOptions};
     use crate::writer::ObjectWriter;
+    use s3stream_codec::{StreamRecordBatch, decode_data_block, gen_object_key};
 
     fn record(stream_id: u64, base_offset: u64, payload: &[u8]) -> StreamRecordBatch {
         StreamRecordBatch::new(stream_id, 1, base_offset, 1, payload.to_vec().into())

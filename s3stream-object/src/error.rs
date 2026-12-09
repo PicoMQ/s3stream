@@ -1,3 +1,4 @@
+use s3stream_codec::CodecError;
 use thiserror::Error;
 
 /// Errors from object format encoding/decoding and object storage operations.
@@ -6,7 +7,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum ObjectError {
     #[error("codec: {0}")]
-    Codec(#[from] s3stream_codec::CodecError),
+    Codec(#[source] CodecError),
 
     #[error("object not found: {key}")]
     NotFound { key: String },
@@ -25,6 +26,27 @@ pub enum ObjectError {
 
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<CodecError> for ObjectError {
+    fn from(error: CodecError) -> Self {
+        match error {
+            CodecError::EmptyBlock
+            | CodecError::BlockTooLarge { .. }
+            | CodecError::TooManyRecords { .. }
+            | CodecError::BlockMagic { .. }
+            | CodecError::TruncatedBlock { .. }
+            | CodecError::TrailingBytes { .. }
+            | CodecError::ShortIndexEntry { .. }
+            | CodecError::MisalignedIndex { .. }
+            | CodecError::IndexTooLarge { .. }
+            | CodecError::FooterLength { .. }
+            | CodecError::FooterMagic { .. } => ObjectError::InvalidFormat {
+                reason: error.to_string(),
+            },
+            error => ObjectError::Codec(error),
+        }
+    }
 }
 
 impl ObjectError {

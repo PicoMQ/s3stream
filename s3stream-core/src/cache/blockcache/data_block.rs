@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tokio::sync::watch;
 
-use s3stream_codec::StreamRecordBatch;
-use s3stream_object::{DataBlockIndex, ObjectReader, decode_data_block};
+use s3stream_codec::{DataBlockIndex, StreamRecordBatch, decode_data_block};
+use s3stream_object::ObjectReader;
 
 use crate::api::StreamError;
 
@@ -101,7 +101,7 @@ impl DataBlock {
                 Ok(())
             }
             Err(e) => {
-                let e = StreamError::from(e);
+                let e = StreamError::Object(s3stream_object::ObjectError::from(e));
                 self.fail_shared(&Arc::new(e));
                 Err(StreamError::Unexpected("data block decode failed".into()))
             }
@@ -473,9 +473,10 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    use s3stream_codec::gen_object_key;
     use s3stream_object::{
         MemoryObjectStorage, ObjectAttributes, ObjectStorage, ObjectWriter, S3ObjectMetadata,
-        S3ObjectType, WriteOptions, gen_object_key,
+        S3ObjectType, WriteOptions,
     };
 
     async fn write_object(

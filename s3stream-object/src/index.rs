@@ -1,74 +1,13 @@
-//! Data block index entry: one fixed-size record per data block in an object.
+//! Index block lookup over the data block index entries of an object.
 //!
 //! `utils.biniarysearch.IndexBlockOrderedBytes`.
 //! Specification: `specification/object-format.md` (index block section).
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
+use s3stream_codec::{BLOCK_HEADER_SIZE, DataBlockIndex, HEADER_SIZE, decode_index};
 
 use crate::error::ObjectError;
 use crate::metadata::NOOP_OFFSET;
-
-/// Encoded size: streamId(8) + startOffset(8) + endOffsetDelta(4) + recordCount(4)
-/// + startPosition(8) + blockSize(4).
-pub const BLOCK_INDEX_SIZE: usize = 36;
-
-/// Index entry describing one data block.
-///
-/// `block_id` is a reader-side ordinal (position in the index
-/// block), not wire format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DataBlockIndex {
-    pub block_id: i32,
-    pub stream_id: u64,
-    pub start_offset: u64,
-    pub end_offset_delta: u32,
-    pub record_count: u32,
-    /// Byte position of the block within the object.
-    pub start_position: u64,
-    /// Byte size of the block.
-    pub size: u32,
-}
-
-impl DataBlockIndex {
-    pub fn end_offset(&self) -> u64 {
-        self.start_offset + self.end_offset_delta as u64
-    }
-
-    pub fn end_position(&self) -> u64 {
-        self.start_position + self.size as u64
-    }
-
-    /// Append the 36-byte wire encoding to `buf`.
-    pub fn encode(&self, buf: &mut BytesMut) {
-        buf.put_u64(self.stream_id);
-        buf.put_u64(self.start_offset);
-        buf.put_u32(self.end_offset_delta);
-        buf.put_u32(self.record_count);
-        buf.put_u64(self.start_position);
-        buf.put_u32(self.size);
-    }
-
-    /// Decode one entry. `block_id` is the ordinal supplied by the caller.
-    pub fn decode(block_id: i32, buf: &[u8]) -> Result<Self, ObjectError> {
-        if buf.len() < BLOCK_INDEX_SIZE {
-            return Err(ObjectError::InvalidFormat {
-                reason: format!(
-                    "index entry needs {BLOCK_INDEX_SIZE} bytes, have {}",
-                    buf.len()
-                ),
-            });
-        }
-        Ok(Self {
-            block_id,
-            stream_id: u64::from_be_bytes(buf[0..8].try_into().unwrap()),
-            start_offset: u64::from_be_bytes(buf[8..16].try_into().unwrap()),
-            end_offset_delta: u32::from_be_bytes(buf[16..20].try_into().unwrap()),
-            record_count: u32::from_be_bytes(buf[20..24].try_into().unwrap()),
-            start_position: u64::from_be_bytes(buf[24..32].try_into().unwrap()),
-            size: u32::from_be_bytes(buf[32..36].try_into().unwrap()),
-        })
-    }
-}
 
 /// Result of an index lookup.
 ///
@@ -93,34 +32,12 @@ pub struct IndexBlock {
 impl IndexBlock {
     /// Parse a full index block payload (`len % 36 == 0`).
     pub fn parse(data: &Bytes) -> Result<Self, ObjectError> {
-        if !data.len().is_multiple_of(BLOCK_INDEX_SIZE) {
-            return Err(ObjectError::InvalidFormat {
-                reason: format!(
-                    "index block length {} not a multiple of {BLOCK_INDEX_SIZE}",
-                    data.len()
-                ),
-            });
-        }
-        let count = data.len() / BLOCK_INDEX_SIZE;
-        let mut entries = Vec::with_capacity(count);
-        for i in 0..count {
-            entries.push(DataBlockIndex::decode(
-                i as i32,
-                &data[i * BLOCK_INDEX_SIZE..],
-            )?);
-        }
-        Ok(Self { entries })
+        Ok(Self {
+            entries: decode_index(data)?,
+        })
     }
 
     /// Serialize all entries (writer side / composite objects).
-    pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(self.entries.len() * BLOCK_INDEX_SIZE);
-        for entry in &self.entries {
-            entry.encode(&mut buf);
-        }
-        buf.freeze()
-    }
-
     pub fn from_entries(entries: Vec<DataBlockIndex>) -> Self {
         Self { entries }
     }
@@ -163,9 +80,6 @@ impl IndexBlock {
         end_offset: u64,
         max_bytes: usize,
     ) -> FindIndexResult {
-        const RECORD_HEADER_SIZE: usize = 33; // StreamRecordBatchCodec.HEADER_SIZE
-        const BLOCK_HEADER_SIZE: usize = 10; // ObjectWriter.DataBlock.BLOCK_HEADER_SIZE
-
         let mut next_start_offset = start_offset;
         let mut next_max_bytes = max_bytes;
         let mut matched = false;
@@ -197,7 +111,7 @@ impl IndexBlock {
                 // First block is not counted against max_bytes (see doc above).
                 if matched {
                     let record_payload_size = (e.size as usize)
-                        .saturating_sub(e.record_count as usize * RECORD_HEADER_SIZE)
+                        .saturating_sub(e.record_count as usize * HEADER_SIZE)
                         .saturating_sub(BLOCK_HEADER_SIZE);
                     next_max_bytes -= next_max_bytes.min(record_payload_size);
                 }
@@ -228,11 +142,6 @@ impl IndexBlock {
 mod tests {
     use super::*;
 
-    #[test]
-    fn entry_size_matches_java() {
-        assert_eq!(BLOCK_INDEX_SIZE, 36);
-    }
-
     fn entry(
         block_id: i32,
         stream_id: u64,
@@ -250,26 +159,6 @@ mod tests {
             start_position,
             size,
         }
-    }
-
-    #[test]
-    fn entry_round_trip() {
-        let e = DataBlockIndex {
-            block_id: 0,
-            stream_id: 9,
-            start_offset: 100,
-            end_offset_delta: 50,
-            record_count: 5,
-            start_position: 4096,
-            size: 1024,
-        };
-        let mut buf = BytesMut::new();
-        e.encode(&mut buf);
-        assert_eq!(buf.len(), BLOCK_INDEX_SIZE);
-        let d = DataBlockIndex::decode(0, &buf).unwrap();
-        assert_eq!(d, e);
-        assert_eq!(d.end_offset(), 150);
-        assert_eq!(d.end_position(), 5120);
     }
 
     #[test]

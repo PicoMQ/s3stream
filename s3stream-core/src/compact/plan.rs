@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use s3stream_object::DataBlockIndex;
+use s3stream_codec::DataBlockIndex;
 
 /// One data block tagged with its source object: the unit compaction moves around.
 ///

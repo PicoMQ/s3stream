@@ -357,7 +357,7 @@ mod tests {
         // "Compaction": rewrite [0,16) into object 2 (same start offset replaces the
         // metadata entry) and delete object 1's bytes.
         commit_stream_object(&f, 2, 0, 16, 64, 128).await;
-        let key1 = s3stream_object::gen_object_key(0, 1);
+        let key1 = s3stream_codec::gen_object_key(0, 1);
         f.storage
             .delete(&[s3stream_object::ObjectPath {
                 bucket_id: 0,

@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use s3stream_codec::StreamRecordBatch;
-use s3stream_object::{ObjectReader, ObjectStorage, S3ObjectMetadata, decode_data_block};
+use s3stream_codec::{StreamRecordBatch, decode_data_block};
+use s3stream_object::{ObjectReader, ObjectStorage, S3ObjectMetadata};
 use s3stream_wal::{RecordOffset, WriteAheadLog};
 use tokio::sync::oneshot;
 
