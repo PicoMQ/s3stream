@@ -224,10 +224,33 @@ impl IdUri {
             .map(|(_, v)| v.as_str())
     }
 
-    pub fn extension_bool(&self, key: &str, default: bool) -> bool {
-        self.extension_str(key)
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(default)
+    pub fn extension_number<T: std::str::FromStr>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, ObjectError> {
+        let Some(value) = self.extension_str(key) else {
+            return Ok(None);
+        };
+        let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+
+        digits
+            .then(|| value.parse().ok())
+            .flatten()
+            .map(Some)
+            .ok_or_else(|| ObjectError::InvalidFormat {
+                reason: format!("IdURI parameter {key} is not a whole number: {value:?}"),
+            })
+    }
+
+    pub fn extension_bool(&self, key: &str, default: bool) -> Result<bool, ObjectError> {
+        match self.extension_str(key) {
+            None => Ok(default),
+            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+            Some(value) => Err(ObjectError::InvalidFormat {
+                reason: format!("IdURI parameter {key} is not true or false: {value:?}"),
+            }),
+        }
     }
 }
 
@@ -254,15 +277,18 @@ impl ObjectStoreAdapter {
     /// Supported protocols:
     /// - `s3`: AWS S3 or compatible. Honors `region`, `endpoint`, `pathStyle`,
     ///   `s3Express` query builder chain).
-    /// - `file`: local filesystem rooted at the path (dev/test).
+    /// - `file`: local filesystem rooted at the path. A completed write has been
+    ///   synced to disk with its parent directory, so it survives a power loss.
+    ///   `fsync=false` skips that, for data that may be lost.
     /// - `mem`: in-memory backend (tests).
     pub fn from_bucket_uri(uri: &str) -> Result<Self, ObjectError> {
         let uri = IdUri::parse(uri)?;
         let inner: std::sync::Arc<dyn object_store::ObjectStore> = match uri.protocol.as_str() {
-            "s3" => std::sync::Arc::new(s3_builder(&uri).build().map_err(ObjectError::Backend)?),
+            "s3" => std::sync::Arc::new(s3_builder(&uri)?.build().map_err(ObjectError::Backend)?),
             "file" => std::sync::Arc::new(
                 object_store::local::LocalFileSystem::new_with_prefix(&uri.path)
-                    .map_err(ObjectError::Backend)?,
+                    .map_err(ObjectError::Backend)?
+                    .with_fsync(uri.extension_bool("fsync", true)?),
             ),
             "mem" => std::sync::Arc::new(object_store::memory::InMemory::new()),
             other => {
@@ -292,7 +318,7 @@ impl ObjectStoreAdapter {
 /// behavior. `s3Express=true` forces it explicitly.
 const S3_EXPRESS_BUCKET_SUFFIX: &str = "--x-s3";
 
-fn s3_builder(uri: &IdUri) -> object_store::aws::AmazonS3Builder {
+fn s3_builder(uri: &IdUri) -> Result<object_store::aws::AmazonS3Builder, ObjectError> {
     let mut builder = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(&uri.path);
     if let Some(region) = uri.extension_str("region") {
         builder = builder.with_region(region);
@@ -303,13 +329,13 @@ fn s3_builder(uri: &IdUri) -> object_store::aws::AmazonS3Builder {
             builder = builder.with_allow_http(true);
         }
     }
-    if uri.extension_bool("pathStyle", false) {
+    if uri.extension_bool("pathStyle", false)? {
         builder = builder.with_virtual_hosted_style_request(false);
     }
-    if uri.extension_bool("s3Express", false) || uri.path.ends_with(S3_EXPRESS_BUCKET_SUFFIX) {
+    if uri.extension_bool("s3Express", false)? || uri.path.ends_with(S3_EXPRESS_BUCKET_SUFFIX) {
         builder = builder.with_s3_express(true);
     }
-    builder
+    Ok(builder)
 }
 
 /// Multipart writer over `object_store::MultipartUpload`.
@@ -361,7 +387,7 @@ impl MultipartWriter for AdapterMultipartWriter {
 #[async_trait]
 impl ObjectStorage for ObjectStoreAdapter {
     async fn readiness_check(&self) -> Result<(), ObjectError> {
-        let key = format!("__pico/readiness_check/{}", std::process::id());
+        let key = format!("__s3stream/readiness_check/{}", std::process::id());
         let path = object_store::path::Path::from(key.as_str());
         self.inner
             .put(&path, object_store::PutPayload::from_static(b"ok"))
@@ -588,6 +614,49 @@ mod tests {
         contract(&adapter).await;
     }
 
+    #[test]
+    fn a_numeric_parameter_parses_only_from_digits() {
+        let uri = IdUri::parse("1@file:///tmp/bucket?size=4096&unit=8g&empty=&sign=-1").unwrap();
+
+        assert_eq!(uri.extension_number::<u64>("size").unwrap(), Some(4096));
+        assert_eq!(uri.extension_number::<u64>("absent").unwrap(), None);
+        assert!(uri.extension_number::<u64>("unit").is_err());
+        assert!(uri.extension_number::<u64>("empty").is_err());
+        assert!(uri.extension_number::<i64>("sign").is_err());
+    }
+
+    #[test]
+    fn fsync_is_on_for_a_file_bucket_unless_the_uri_turns_it_off() {
+        let fsync = |uri: &str| IdUri::parse(uri).unwrap().extension_bool("fsync", true);
+
+        assert!(fsync("1@file:///tmp/bucket").unwrap());
+        assert!(fsync("1@file:///tmp/bucket?fsync=true").unwrap());
+        assert!(fsync("1@file:///tmp/bucket?fsync=TRUE").unwrap());
+        assert!(!fsync("1@file:///tmp/bucket?fsync=false").unwrap());
+        assert!(!fsync("1@file:///tmp/bucket?fsync=FALSE").unwrap());
+        assert!(fsync("1@file:///tmp/bucket?fsync=no").is_err());
+        assert!(ObjectStoreAdapter::from_bucket_uri("1@file:///tmp?fsync=no").is_err());
+    }
+
+    #[tokio::test]
+    async fn file_adapter_contract_with_and_without_fsync() {
+        for fsync in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "s3stream-file-contract-{}-{fsync}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let adapter = ObjectStoreAdapter::from_bucket_uri(&format!(
+                "4@file://{}?fsync={fsync}",
+                dir.display()
+            ))
+            .unwrap();
+            assert_eq!(adapter.bucket_id(), 4);
+            contract(&adapter).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn memory_storage_contract() {
         let storage = MemoryObjectStorage::new(0);
@@ -597,7 +666,7 @@ mod tests {
     #[test]
     fn s3_express_enabled_by_param() {
         let uri = IdUri::parse("0@s3://my-bucket?region=us-east-1&s3Express=true").unwrap();
-        let builder = s3_builder(&uri);
+        let builder = s3_builder(&uri).unwrap();
         assert_eq!(
             builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Express),
             Some("true".into())
@@ -611,7 +680,7 @@ mod tests {
     #[test]
     fn s3_express_enabled_by_directory_bucket_name() {
         let uri = IdUri::parse("0@s3://my-wal--use1-az4--x-s3?region=us-east-1").unwrap();
-        let builder = s3_builder(&uri);
+        let builder = s3_builder(&uri).unwrap();
         assert_eq!(
             builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Express),
             Some("true".into())
@@ -624,7 +693,7 @@ mod tests {
             "0@s3://my-bucket?region=us-east-1&endpoint=http://127.0.0.1:9000&pathStyle=true",
         )
         .unwrap();
-        let builder = s3_builder(&uri);
+        let builder = s3_builder(&uri).unwrap();
         let express = builder
             .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Express)
             .unwrap_or_else(|| "false".into());
@@ -646,7 +715,7 @@ mod tests {
         assert_eq!(uri.path, "my-bucket");
         assert_eq!(uri.extension_str("region"), Some("us-east-1"));
         assert_eq!(uri.extension_str("endpoint"), Some("http://127.0.0.1:9000"));
-        assert!(uri.extension_bool("pathStyle", false));
+        assert!(uri.extension_bool("pathStyle", false).unwrap());
 
         assert!(IdUri::parse("no-id-here").is_err());
         assert!(IdUri::parse("x@s3://b").is_err());

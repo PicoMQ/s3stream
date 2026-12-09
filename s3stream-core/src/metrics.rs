@@ -7,17 +7,15 @@
 
 /// Histogram of every engine operation's latency in nanoseconds, dimensioned by
 /// `operation_type`/`operation_name` (+ `stage` for staged operations).
-pub const OPERATION_LATENCY: &str = "kafka_stream_operation_latency";
-pub const NETWORK_INBOUND_USAGE: &str = "kafka_stream_network_inbound_usage";
-pub const NETWORK_OUTBOUND_USAGE: &str = "kafka_stream_network_outbound_usage";
-pub const NETWORK_INBOUND_LIMITER_QUEUE_TIME: &str =
-    "kafka_stream_network_inbound_limiter_queue_time";
+pub const OPERATION_LATENCY: &str = "s3stream_operation_latency";
+pub const NETWORK_INBOUND_USAGE: &str = "s3stream_network_inbound_usage";
+pub const NETWORK_OUTBOUND_USAGE: &str = "s3stream_network_outbound_usage";
+pub const NETWORK_INBOUND_LIMITER_QUEUE_TIME: &str = "s3stream_network_inbound_limiter_queue_time";
 pub const NETWORK_OUTBOUND_LIMITER_QUEUE_TIME: &str =
-    "kafka_stream_network_outbound_limiter_queue_time";
-pub const NETWORK_INBOUND_LIMITER_QUEUE_SIZE: &str =
-    "kafka_stream_network_inbound_limiter_queue_size";
+    "s3stream_network_outbound_limiter_queue_time";
+pub const NETWORK_INBOUND_LIMITER_QUEUE_SIZE: &str = "s3stream_network_inbound_limiter_queue_size";
 pub const NETWORK_OUTBOUND_LIMITER_QUEUE_SIZE: &str =
-    "kafka_stream_network_outbound_limiter_queue_size";
+    "s3stream_network_outbound_limiter_queue_size";
 
 pub const LABEL_OPERATION_TYPE: &str = "operation_type";
 pub const LABEL_OPERATION_NAME: &str = "operation_name";
@@ -30,7 +28,7 @@ pub const LABEL_STATUS_FAILED: &str = "failed";
 pub const LABEL_STATUS_HIT: &str = "hit";
 pub const LABEL_STATUS_MISS: &str = "miss";
 
-/// Operation identity for `kafka_stream_operation_latency`. The
+/// Operation identity for `s3stream_operation_latency`. The
 /// `operation_type` and `name` label values are kept stable for dashboards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum S3Operation {
@@ -214,7 +212,7 @@ fn record_guarded(value: i64, emit: impl FnOnce(f64)) {
     }
 }
 
-/// Record `kafka_stream_operation_latency{operation_type, operation_name}`.
+/// Record `s3stream_operation_latency{operation_type, operation_name}`.
 /// There is no level gate. Host recorders filter.
 pub fn record_operation_latency(operation: S3Operation, elapsed_nanos: i64) {
     record_guarded(elapsed_nanos, |value| {
@@ -227,7 +225,7 @@ pub fn record_operation_latency(operation: S3Operation, elapsed_nanos: i64) {
     });
 }
 
-/// Record `kafka_stream_operation_latency{operation_type, operation_name, stage}`.
+/// Record `s3stream_operation_latency{operation_type, operation_name, stage}`.
 pub fn record_stage_latency(stage: S3Stage, elapsed_nanos: i64) {
     record_guarded(elapsed_nanos, |value| {
         metrics::histogram!(
@@ -243,7 +241,7 @@ pub fn record_stage_latency(stage: S3Stage, elapsed_nanos: i64) {
 /// Count network usage bytes per direction and throttle strategy.
 ///
 /// →
-/// `kafka_stream_network_{in,out}bound_usage{type=<strategy>}`.
+/// `s3stream_network_{in,out}bound_usage{type=<strategy>}`.
 pub fn record_network_usage(
     direction: Direction,
     strategy: s3stream_object::storage::ThrottleStrategy,
@@ -399,7 +397,7 @@ mod tests {
         });
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0].0, "kafka_stream_operation_latency");
+        assert_eq!(events[0].0, "s3stream_operation_latency");
         assert!(
             events[0]
                 .1

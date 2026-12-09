@@ -562,15 +562,14 @@ mod tests {
     async fn failover_recovers_acked_records_only() {
         let object_storage: Arc<dyn ObjectStorage> = Arc::new(MemoryObjectStorage::new(0));
         let manager = MemoryMetadataManager::new();
+        let mut wal_config = ObjectWalConfig::from_uri(WAL_URI).unwrap();
+        wal_config.cluster_id = CLUSTER.into();
         let reservation = Arc::new(ObjectReservationService::new(
             Arc::clone(&object_storage),
-            CLUSTER.into(),
-            0,
+            &wal_config,
         ));
         reservation.acquire(NODE_A, 1, false).await.unwrap();
 
-        let mut wal_config = ObjectWalConfig::from_uri(WAL_URI).unwrap();
-        wal_config.cluster_id = CLUSTER.into();
         wal_config.node_id = NODE_A;
         wal_config.epoch = 1;
         wal_config.batch_interval = Duration::from_millis(5);

@@ -18,6 +18,9 @@ v1 object:  {nodePrefix}{epoch}/wal/{startOffset}-{endOffset}
 ```
 
 - The md5 prefix spreads nodes across S3 key partitions.
+- `namespace` is the `namespace` parameter of the WAL location, empty by default. The
+  Java implementation and s3stream 0.1 both write `_kafka_`. A host that must read a WAL
+  they wrote sets it, or the WAL is not found and its unuploaded records are not recovered.
 - `epoch` is the **node epoch** granted by the metadata plane at open time; a new epoch
   fences all previous writers of this WAL.
 - Offsets are logical byte offsets in the WAL's continuous address space.
@@ -26,7 +29,7 @@ v1 object:  {nodePrefix}{epoch}/wal/{startOffset}-{endOffset}
 
 ## WAL object layout
 
-Each WAL object = `WALObjectHeader` + concatenated records.
+Each WAL object = a bulk header (`WALObjectHeader` upstream) + concatenated records.
 
 Header v1 (magic `0xEDCBA987`, 48 bytes) — v0 (magic `0x12345678`, 40 bytes) lacks trimOffset:
 

@@ -31,6 +31,9 @@ pub enum StreamError {
     #[error("over capacity: {reason}")]
     OverCapacity { reason: String },
 
+    #[error("storage stopped: {reason}")]
+    Stopped { reason: String },
+
     #[error("object {object_id} does not exist")]
     ObjectNotExist { object_id: u64 },
 

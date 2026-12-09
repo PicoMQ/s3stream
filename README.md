@@ -7,7 +7,7 @@ Wire formats live in `specification/` and are pinned by golden fixtures in `conf
 ```
 s3stream (facade: Config, builder)
   └── s3stream-core   (S3Storage pipeline, cache, compaction)
-        ├── s3stream-wal     (object WAL, memory WAL)
+        ├── s3stream-wal     (object WAL, disk WAL, memory WAL)
         └── s3stream-object  (object format, ObjectStorage over object_store)
               └── s3stream-codec  (record codec, WAL framing, CRC)
 ```
@@ -16,7 +16,7 @@ s3stream (facade: Config, builder)
 
 ```toml
 [dependencies]
-s3stream = { git = "https://github.com/PicoMQ/s3stream", tag = "v0.1.2" }
+s3stream = { git = "https://github.com/PicoMQ/s3stream", tag = "v0.2.0" }
 ```
 
 ## Build

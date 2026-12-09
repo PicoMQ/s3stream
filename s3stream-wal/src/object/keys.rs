@@ -7,16 +7,13 @@ use md5::{Digest, Md5};
 
 use s3stream_object::ObjectInfo;
 
-use super::header::{TRIM_OFFSET_NONE, calculate_end_offset_v0};
+use crate::bulk::BULK_HEADER_SIZE_V0;
 
 /// WAL data files align to 64 MiB boundaries.
 pub const DATA_FILE_ALIGN_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Delimiter between start and end offset in v1 keys.
 pub const OBJECT_PATH_OFFSET_DELIMITER: char = '-';
-
-/// Namespace prefix used in all node paths.
-pub const DEFAULT_NAMESPACE: &str = "_kafka_";
 
 /// Sentinel stream id / epoch of the fake record appended by `trim` to persist the
 ///
@@ -39,14 +36,19 @@ pub struct WalObject {
 ///
 /// `ObjectUtils#nodePrefix`. Must be byte-identical to Java (mixed clusters,
 /// failover readers).
-pub fn node_prefix(cluster_id: &str, node_id: u32, wal_type: Option<&str>) -> String {
+pub fn node_prefix(
+    namespace: &str,
+    cluster_id: &str,
+    node_id: u32,
+    wal_type: Option<&str>,
+) -> String {
     let digest = Md5::digest(node_id.to_string().as_bytes());
     let md5_hex = hex::encode_upper(digest);
     let type_suffix = match wal_type {
         Some(t) if !t.trim().is_empty() => format!("_{t}"),
         _ => String::new(),
     };
-    format!("{md5_hex}/{DEFAULT_NAMESPACE}{cluster_id}/{node_id}{type_suffix}/")
+    format!("{md5_hex}/{namespace}{cluster_id}/{node_id}{type_suffix}/")
 }
 
 /// Key for a v1 WAL object: `{nodePrefix}{epoch}/wal/{startOffset}-{endOffset}`.
@@ -102,7 +104,8 @@ pub fn parse_wal_objects(objects: Vec<ObjectInfo>) -> Vec<WalObject> {
                     key: key.clone(),
                     epoch,
                     start_offset,
-                    end_offset: calculate_end_offset_v0(start_offset, object.size),
+                    end_offset: start_offset
+                        + object.size.checked_sub(BULK_HEADER_SIZE_V0 as u64)?,
                     size: object.size,
                 })
             }
@@ -156,13 +159,10 @@ pub fn ceil_align_offset(offset: u64) -> u64 {
     offset.div_ceil(DATA_FILE_ALIGN_SIZE) * DATA_FILE_ALIGN_SIZE
 }
 
-/// Latest trim offset semantics helper: `TRIM_OFFSET_NONE` (-1) means never trimmed.
-pub use super::header::TRIM_OFFSET_NONE as NO_TRIM_OFFSET;
-const _: () = assert!(TRIM_OFFSET_NONE == -1);
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::JAVA_NAMESPACE;
     use s3stream_object::{ObjectInfo, ObjectPath};
 
     fn info(key: &str, size: u64) -> ObjectInfo {
@@ -195,16 +195,16 @@ mod tests {
     #[test]
     fn node_prefix_matches_java() {
         assert_eq!(
-            node_prefix("cluster", 1, None),
+            node_prefix(JAVA_NAMESPACE, "cluster", 1, None),
             "C4CA4238A0B923820DCC509A6F75849B/_kafka_cluster/1/"
         );
         assert_eq!(
-            node_prefix("cluster", 1, Some("snapshot")),
+            node_prefix(JAVA_NAMESPACE, "cluster", 1, Some("snapshot")),
             "C4CA4238A0B923820DCC509A6F75849B/_kafka_cluster/1_snapshot/"
         );
         assert_eq!(
-            node_prefix("cluster", 1, Some(" ")),
-            node_prefix("cluster", 1, None)
+            node_prefix(JAVA_NAMESPACE, "cluster", 1, Some(" ")),
+            node_prefix(JAVA_NAMESPACE, "cluster", 1, None)
         );
     }
 
@@ -220,7 +220,7 @@ mod tests {
         for case in cases {
             let cluster_id = case["cluster_id"].as_str().unwrap();
             let node_id = case["node_id"].as_u64().unwrap() as u32;
-            let prefix = node_prefix(cluster_id, node_id, None);
+            let prefix = node_prefix(JAVA_NAMESPACE, cluster_id, node_id, None);
             assert_eq!(prefix, case["prefix"].as_str().unwrap());
             assert_eq!(
                 gen_object_path_v1(&prefix, 3, 8192, 12288),
@@ -230,8 +230,17 @@ mod tests {
     }
 
     #[test]
+    fn a_v0_object_shorter_than_its_header_is_skipped() {
+        let prefix = node_prefix("", "c", 2, None);
+
+        let parsed = parse_wal_objects(vec![info(&format!("{prefix}5/wal/0"), 10)]);
+
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
     fn parse_supports_v0_and_v1_keys() {
-        let prefix = node_prefix("c", 2, None);
+        let prefix = node_prefix("", "c", 2, None);
         let objects = vec![
             info(
                 &format!("{prefix}5/wal/128-{}", 128 + DATA_FILE_ALIGN_SIZE),

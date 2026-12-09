@@ -7,16 +7,16 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use s3stream_codec::{StreamRecordBatch, WAL_RECORD_HEADER_SIZE, WalRecordHeader, wal_crc32};
+use s3stream_codec::StreamRecordBatch;
 use s3stream_object::{ObjectPath, ObjectStorage, WriteOptions};
 
+use crate::bulk::{self, TRIM_OFFSET_NONE};
 use crate::{AppendListener, AppendResult, OpenMode, PendingAppend, RecordOffset, WalError};
 
 use super::config::ObjectWalConfig;
-use super::header::{TRIM_OFFSET_NONE, WalObjectHeader};
 use super::keys::{
     DATA_FILE_ALIGN_SIZE, TRIM_RECORD_SENTINEL, WalObject, ceil_align_offset, node_prefix,
 };
@@ -105,6 +105,7 @@ pub struct ObjectWalWriter {
 impl ObjectWalWriter {
     pub fn new(storage: Arc<dyn ObjectStorage>, config: ObjectWalConfig) -> Self {
         let prefix = node_prefix(
+            &config.namespace,
             &config.cluster_id,
             config.node_id,
             Some(config.wal_type.as_str()),
@@ -246,7 +247,7 @@ impl ObjectWalWriter {
                 cap_bytes: inner.config.max_unflushed_bytes,
             });
         }
-        let data_size = record.encoded().len() as u64 + WAL_RECORD_HEADER_SIZE as u64;
+        let data_size = bulk::frame_size(&record);
         if data_size > DATA_FILE_ALIGN_SIZE {
             return Err(WalError::RecordTooLarge {
                 size: data_size,
@@ -559,37 +560,24 @@ async fn upload_bulk(
     base_offset: u64,
     mut records: Vec<PendingRecord>,
 ) {
-    // Order by <streamId, baseOffset>.
-    records.sort_by(|a, b| {
-        a.record
-            .stream_id()
-            .cmp(&b.record.stream_id())
-            .then(a.record.base_offset().cmp(&b.record.base_offset()))
-    });
+    records.sort_by(|a, b| bulk::order(&a.record, &b.record));
 
-    let mut next_offset = base_offset;
-    let mut last_record_offset = next_offset;
-    let data_length: u64 = records.iter().map(|r| r.size).sum();
-
-    let header = WalObjectHeader::v1(
+    let ordered: Vec<&StreamRecordBatch> = records.iter().map(|r| &r.record).collect();
+    let mut payload = BytesMut::with_capacity(bulk::encoded_size(&ordered));
+    let offsets = bulk::encode(
+        &mut payload,
+        &ordered,
         base_offset,
-        data_length,
         inner.config.node_id,
         inner.config.epoch,
         inner.trim_offset.load(Ordering::SeqCst),
     );
-    let mut payload = BytesMut::with_capacity(header.size() + data_length as usize);
-    payload.put(header.marshal());
-    for record in records.iter_mut() {
-        record.offset = next_offset;
-        last_record_offset = record.offset;
-        let body = record.record.encoded();
-        let frame_header =
-            WalRecordHeader::data(record.offset, body.len() as u32, wal_crc32(&body));
-        payload.put_slice(&frame_header.marshal());
-        payload.put_slice(&body);
-        next_offset += record.size;
+
+    for (record, offset) in records.iter_mut().zip(offsets) {
+        record.offset = offset;
     }
+    let last_record_offset = records.last().map_or(base_offset, |r| r.offset);
+    let next_offset = records.last().map_or(base_offset, |r| r.offset + r.size);
 
     let end_offset = ceil_align_offset(next_offset);
     let object_length = payload.len() as u64;
@@ -736,7 +724,7 @@ fn complete_bulk(inner: &Arc<Inner>, bulk: UploadingBulk, fenced: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::header::WAL_HEADER_SIZE_V1;
+    use crate::bulk::{BULK_HEADER_SIZE_V1, BulkHeader};
     use crate::{NoopReservationService, ReservationService};
     use async_trait::async_trait;
     use s3stream_object::{MemoryObjectStorage, ReadOptions};
@@ -789,12 +777,12 @@ mod tests {
             .read(&ReadOptions::default(), &objects[0].key)
             .await
             .unwrap();
-        let header = WalObjectHeader::unmarshal(&bytes).unwrap();
+        let header = BulkHeader::unmarshal(&bytes).unwrap();
         assert_eq!(header.start_offset, 0);
         assert_eq!(header.trim_offset, TRIM_OFFSET_NONE);
         assert_eq!(
             header.body_length as usize,
-            bytes.len() - WAL_HEADER_SIZE_V1
+            bytes.len() - BULK_HEADER_SIZE_V1
         );
     }
 
@@ -1011,6 +999,7 @@ mod tests {
             puts: Mutex::new(Vec::new()),
         });
         let mut config = ObjectWalConfig::defaults();
+        config.namespace = crate::testing::JAVA_NAMESPACE.to_owned();
         config.cluster_id = manifest["cluster_id"].as_str().unwrap().to_string();
         config.node_id = manifest["node_id"].as_u64().unwrap() as u32;
         config.epoch = manifest["epoch"].as_u64().unwrap();

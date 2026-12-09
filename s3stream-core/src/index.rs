@@ -21,10 +21,10 @@ use crate::manager::CommitStreamSetObjectRequest;
 
 const VERSION: i16 = 0;
 
-/// (env `PICO_STREAM_RANGE_INDEX_COMPACT_NUM`, default 3).
+/// (env `S3STREAM_RANGE_INDEX_COMPACT_NUM`, default 3).
 pub const DEFAULT_COMPACT_NUM: usize = 3;
 
-/// (env `PICO_STREAM_RANGE_INDEX_MAX_SIZE`, default 1 MiB).
+/// (env `S3STREAM_RANGE_INDEX_MAX_SIZE`, default 1 MiB).
 pub const DEFAULT_MAX_INDEX_SIZE: usize = 1024 * 1024;
 
 /// At most one stream-close-triggered flush per interval.
@@ -213,8 +213,8 @@ impl LocalStreamRangeIndexCache {
         let cache = Self {
             node_id,
             storage,
-            compact_num: env_usize("PICO_STREAM_RANGE_INDEX_COMPACT_NUM", DEFAULT_COMPACT_NUM),
-            max_index_size: env_usize("PICO_STREAM_RANGE_INDEX_MAX_SIZE", DEFAULT_MAX_INDEX_SIZE),
+            compact_num: env_usize("S3STREAM_RANGE_INDEX_COMPACT_NUM", DEFAULT_COMPACT_NUM),
+            max_index_size: env_usize("S3STREAM_RANGE_INDEX_MAX_SIZE", DEFAULT_MAX_INDEX_SIZE),
             state: Mutex::new(CacheState {
                 streams: BTreeMap::new(),
                 total_size: 0,

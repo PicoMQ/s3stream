@@ -38,7 +38,7 @@ pub use s3stream_core::manager::{
     ObjectManager as ObjectManagerTrait, StreamManager as StreamManagerTrait, StreamState,
 };
 pub use s3stream_core::memory::{MemoryKvClient, MemoryMetadataManager};
-/// Metric names/labels (`kafka_stream_*`) and recording helpers. Hosts install a
+/// Metric names/labels (`s3stream_*`) and recording helpers. Hosts install a
 /// [`metrics`](https://docs.rs/metrics) recorder to export them.
 pub use s3stream_core::metrics;
 pub use s3stream_core::{
@@ -53,6 +53,7 @@ pub use s3stream_object::{ObjectStorage as ObjectStorageTrait, S3ObjectMetadata}
 // scheme and path/error types.
 pub use s3stream_object::{IdUri, MemoryObjectStorage, ObjectStoreAdapter};
 pub use s3stream_object::{ObjectError, ObjectPath, gen_object_key};
+pub use s3stream_wal::disk;
 pub use s3stream_wal::object::{ObjectReservationService, ObjectWalConfig, ObjectWalService};
 pub use s3stream_wal::{
     OpenMode, ReservationService, WalError, WriteAheadLog as WriteAheadLogTrait,

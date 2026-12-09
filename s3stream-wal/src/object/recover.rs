@@ -18,9 +18,9 @@ use s3stream_codec::{
 };
 use s3stream_object::{ObjectError, ObjectStorage, ReadOptions, ThrottleStrategy};
 
+use crate::bulk::{BULK_HEADER_SIZE_V1, BulkHeader, TRIM_OFFSET_NONE};
 use crate::{RecordOffset, RecoverResult, RecoverStream, WalError};
 
-use super::header::{MAX_WAL_HEADER_SIZE, TRIM_OFFSET_NONE, WalObjectHeader};
 use super::keys::{TRIM_RECORD_SENTINEL, WalObject, parse_wal_objects, skip_overlap_objects};
 
 /// Discover this WAL's objects: LIST under the node prefix, parse keys, sort
@@ -46,11 +46,11 @@ async fn get_trim_offset(
         throttle: ThrottleStrategy::Bypass,
         bucket_id: Some(object.bucket_id),
     };
-    let end = (MAX_WAL_HEADER_SIZE as u64).min(object.size);
+    let end = (BULK_HEADER_SIZE_V1 as u64).min(object.size);
     let buffer = storage
         .range_read(&options, &object.key, 0, Some(end))
         .await?;
-    let header = WalObjectHeader::unmarshal(&buffer)?;
+    let header = BulkHeader::unmarshal(&buffer)?;
     Ok(header.trim_offset)
 }
 
@@ -177,7 +177,7 @@ impl RecoverIterator {
             .await
             .map_err(|e| WalError::Recovery(format!("readahead task failed: {e}")))??;
         self.readahead_data_size = self.readahead_data_size.saturating_sub(buffer.len() as u64);
-        let header = WalObjectHeader::unmarshal(&buffer)?;
+        let header = BulkHeader::unmarshal(&buffer)?;
         self.data = buffer.slice(header.size()..);
         Ok(())
     }
@@ -352,6 +352,7 @@ mod tests {
         }
 
         let node_prefix = super::super::keys::node_prefix(
+            crate::testing::JAVA_NAMESPACE,
             manifest["cluster_id"].as_str().unwrap(),
             manifest["node_id"].as_u64().unwrap() as u32,
             None,

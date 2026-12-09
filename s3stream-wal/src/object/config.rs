@@ -12,6 +12,7 @@ use crate::{NoopReservationService, OpenMode, ReservationService, WalError};
 pub struct ObjectWalConfig {
     /// Bucket URI this WAL was built from (IdURI format, reconstructable).
     pub uri: String,
+    pub namespace: String,
     pub cluster_id: String,
     pub node_id: u32,
     /// Node epoch granted by the metadata plane. Fences older writers.
@@ -41,6 +42,7 @@ impl ObjectWalConfig {
     pub fn defaults() -> Self {
         Self {
             uri: String::new(),
+            namespace: String::new(),
             cluster_id: String::new(),
             node_id: 0,
             epoch: 0,
@@ -78,50 +80,40 @@ impl ObjectWalConfig {
         let mut config = Self::defaults();
         config.uri = uri.to_string();
         config.bucket_id = parsed.id;
-        if let Some(v) = parsed
-            .extension_str("batchInterval")
-            .and_then(numeric::<u64>)
-        {
+        if let Some(namespace) = parsed.extension_str("namespace") {
+            config.namespace = namespace.to_owned();
+        }
+        if let Some(v) = parsed.extension_number::<u64>("batchInterval")? {
             config.batch_interval = Duration::from_millis(v);
         }
-        if let Some(v) = parsed
-            .extension_str("maxBytesInBatch")
-            .and_then(numeric::<u64>)
-        {
+        if let Some(v) = parsed.extension_number::<u64>("maxBytesInBatch")? {
             config.max_bytes_in_batch = v;
         }
-        if let Some(v) = parsed
-            .extension_str("maxUnflushedBytes")
-            .and_then(numeric::<u64>)
-        {
+        if let Some(v) = parsed.extension_number::<u64>("maxUnflushedBytes")? {
             config.max_unflushed_bytes = v;
         }
-        if let Some(v) = parsed
-            .extension_str("maxInflightUploadCount")
-            .and_then(numeric::<usize>)
-        {
+        if let Some(v) = parsed.extension_number::<usize>("maxInflightUploadCount")? {
             config.max_inflight_upload_count = v.max(1);
         }
-        if let Some(v) = parsed
-            .extension_str("readaheadDataSize")
-            .and_then(numeric::<u64>)
-        {
+        if let Some(v) = parsed.extension_number::<u64>("readaheadDataSize")? {
             config.readahead_data_size = v.max(1);
         }
         Ok(config)
     }
 }
 
-fn numeric<T: std::str::FromStr>(s: &str) -> Option<T> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_namespace_is_empty_unless_the_location_names_one() {
+        let plain = ObjectWalConfig::from_uri("0@mem://wal").unwrap();
+        let named = ObjectWalConfig::from_uri("0@mem://wal?namespace=east_").unwrap();
+
+        assert_eq!(plain.namespace, "");
+        assert_eq!(named.namespace, "east_");
+    }
 
     #[test]
     fn defaults_match_java_builder() {
@@ -148,10 +140,17 @@ mod tests {
     }
 
     #[test]
-    fn non_numeric_extensions_ignored() {
-        let c = ObjectWalConfig::from_uri("0@s3://bucket?batchInterval=-5&maxBytesInBatch=abc")
-            .unwrap();
-        assert_eq!(c.batch_interval, Duration::from_millis(250));
-        assert_eq!(c.max_bytes_in_batch, 8 * 1024 * 1024);
+    fn a_value_that_is_not_a_number_is_refused() {
+        for uri in [
+            "0@s3://bucket?batchInterval=-5",
+            "0@s3://bucket?maxBytesInBatch=abc",
+        ] {
+            let refused = ObjectWalConfig::from_uri(uri).err().unwrap();
+
+            assert!(
+                refused.to_string().contains("is not a whole number"),
+                "{uri}: {refused}"
+            );
+        }
     }
 }

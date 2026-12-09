@@ -201,7 +201,7 @@ impl Drop for BandwidthLimiter {
 
 /// Records directional network metrics while delegating throttling. After
 /// every consume it counts
-/// `kafka_stream_network_{in,out}bound_usage{type=<strategy>}`, records
+/// `s3stream_network_{in,out}bound_usage{type=<strategy>}`, records
 /// `..._limiter_queue_time{type}` when the request queued, and publishes the
 /// queue-size gauge. In SHARED mode both directions wrap the same underlying
 pub struct MeteredBandwidthLimiter {
@@ -250,10 +250,10 @@ impl Shared {
     /// `availableTokens = max(-maxTokens, tokens - size)`.
     fn reduce_token(&self, size: i64) {
         self.available_tokens
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 Some((old - size).max(-self.max_tokens))
             })
-            .expect("fetch_update closure always returns Some");
+            .expect("the update closure always returns Some");
     }
 
     /// ` + signal) followed by
@@ -262,10 +262,10 @@ impl Shared {
     fn refill_and_drain(&self) {
         let mut state = self.state.lock().expect("limiter poisoned");
         self.available_tokens
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 Some((old + self.token_size).min(self.max_tokens))
             })
-            .expect("fetch_update closure always returns Some");
+            .expect("the update closure always returns Some");
         while self.available_tokens.load(Ordering::Acquire) > 0 {
             let Some(mut head) = state.queued.pop() else {
                 break;

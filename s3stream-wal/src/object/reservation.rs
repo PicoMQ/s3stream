@@ -12,7 +12,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use s3stream_object::{ObjectStorage, ReadOptions, ThrottleStrategy, WriteOptions};
 
-use super::keys::DEFAULT_NAMESPACE;
+use super::config::ObjectWalConfig;
 use crate::{ReservationService, WalError};
 
 pub const S3_RESERVATION_OBJECT_MAGIC_CODE: u32 = 0x1234_5678;
@@ -21,23 +21,25 @@ pub const S3_RESERVATION_OBJECT_LENGTH: usize = 4 + 8 + 8 + 1;
 
 pub struct ObjectReservationService {
     storage: Arc<dyn ObjectStorage>,
+    namespace: String,
     cluster_id: String,
     bucket_id: i16,
 }
 
 impl ObjectReservationService {
-    pub fn new(storage: Arc<dyn ObjectStorage>, cluster_id: String, bucket_id: i16) -> Self {
+    pub fn new(storage: Arc<dyn ObjectStorage>, config: &ObjectWalConfig) -> Self {
         Self {
             storage,
-            cluster_id,
-            bucket_id,
+            namespace: config.namespace.clone(),
+            cluster_id: config.cluster_id.clone(),
+            bucket_id: config.bucket_id,
         }
     }
 
     fn path(&self, node_id: u32) -> String {
         format!(
-            "reservation/{DEFAULT_NAMESPACE}{}/{node_id}",
-            self.cluster_id
+            "reservation/{}{}/{node_id}",
+            self.namespace, self.cluster_id
         )
     }
 
@@ -105,11 +107,12 @@ mod tests {
     use s3stream_object::MemoryObjectStorage;
 
     fn service() -> ObjectReservationService {
-        ObjectReservationService::new(
-            Arc::new(MemoryObjectStorage::new(0)),
-            "clusterX".to_string(),
-            0,
-        )
+        let config = ObjectWalConfig {
+            cluster_id: "clusterX".into(),
+            ..ObjectWalConfig::defaults()
+        };
+
+        ObjectReservationService::new(Arc::new(MemoryObjectStorage::new(0)), &config)
     }
 
     #[test]

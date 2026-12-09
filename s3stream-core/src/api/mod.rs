@@ -103,6 +103,9 @@ pub trait Stream: Send + Sync {
 
     /// Close and delete the stream.
     async fn destroy(&self) -> Result<(), StreamError>;
+
+    /// Wait until every record before `offset` is durable.
+    async fn confirmed(&self, offset: u64) -> Result<(), StreamError>;
 }
 
 /// Stream lifecycle entry point.
