@@ -6,20 +6,14 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 
-use s3stream_codec::StreamRecordBatch;
+use s3stream_codec::{
+    BLOCK_INDEX_SIZE, DataBlockIndex, FOOTER_SIZE, Footer, StreamRecordBatch, encode_data_block,
+    gen_object_key,
+};
 
 use crate::error::ObjectError;
-use crate::index::{BLOCK_INDEX_SIZE, DataBlockIndex};
-use crate::metadata::gen_object_key;
 use crate::storage::{MultipartWriter, ObjectStorage, WriteOptions};
 
-/// Data block magic / default flag bytes.
-pub const DATA_BLOCK_MAGIC: u8 = 0x5A;
-pub const DATA_BLOCK_DEFAULT_FLAG: u8 = 0x02;
-/// Layout: magic(1) + flag(1) + count(4) + len(4).
-pub const BLOCK_HEADER_SIZE: usize = 10;
-pub const FOOTER_SIZE: usize = 48;
-pub const FOOTER_MAGIC: u64 = 0x88E2_41B7_85F4_CFF7;
 pub const MIN_PART_SIZE: usize = 5 * 1024 * 1024;
 
 /// A stream's contiguous range covered by an object being written. Reported to the
@@ -44,16 +38,16 @@ struct DataBlock {
 }
 
 impl DataBlock {
-    fn new(stream_id: u64, records: &[StreamRecordBatch]) -> Self {
-        let encoded = encode_data_block(records);
-        Self {
+    fn new(stream_id: u64, records: &[StreamRecordBatch]) -> Result<Self, ObjectError> {
+        let encoded = encode_data_block(records)?;
+        Ok(Self {
             encoded,
             stream_id,
             epoch: records[0].epoch(),
             start_offset: records[0].base_offset(),
             end_offset: records[records.len() - 1].last_offset(),
             record_count: records.len() as u32,
-        }
+        })
     }
 
     fn size(&self) -> usize {
@@ -121,7 +115,7 @@ impl ObjectWriter {
     ) -> Result<(), ObjectError> {
         self.check(stream_id, records)?;
         for block_records in self.group_by_block(records) {
-            let block = DataBlock::new(stream_id, &block_records);
+            let block = DataBlock::new(stream_id, &block_records)?;
             self.waiting_upload_size += block.size();
             self.waiting_upload_blocks.push(block);
         }
@@ -234,10 +228,11 @@ impl ObjectWriter {
         let index_size = index_buf.len();
         tail.put_slice(&index_buf);
 
-        tail.put_u64(index_position);
-        tail.put_u32(index_size as u32);
-        tail.put_bytes(0, 40 - 8 - 4);
-        tail.put_u64(FOOTER_MAGIC);
+        Footer {
+            index_position,
+            index_size: index_size as u32,
+        }
+        .encode(&mut tail);
 
         self.writer.write(tail.freeze()).await?;
         self.object_size = index_position + index_size as u64 + FOOTER_SIZE as u64;
@@ -301,28 +296,12 @@ impl ObjectWriter {
     }
 }
 
-/// Encode one data block (header + concatenated encoded records) for one
-/// stream. Exposed for tests and the WAL-side recovery upload, which builds
-/// blocks directly.
-pub fn encode_data_block(records: &[StreamRecordBatch]) -> Bytes {
-    assert!(!records.is_empty(), "data block must contain records");
-    let data_len: usize = records.iter().map(|r| r.encoded().len()).sum();
-    let mut buf = BytesMut::with_capacity(BLOCK_HEADER_SIZE + data_len);
-    buf.put_u8(DATA_BLOCK_MAGIC);
-    buf.put_u8(DATA_BLOCK_DEFAULT_FLAG);
-    buf.put_u32(records.len() as u32);
-    buf.put_u32(data_len as u32);
-    for record in records {
-        buf.put_slice(&record.encoded());
-    }
-    buf.freeze()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::memory::MemoryObjectStorage;
     use crate::storage::ReadOptions;
+    use s3stream_codec::{BLOCK_HEADER_SIZE, FOOTER_MAGIC};
 
     #[test]
     fn constants_match_java() {

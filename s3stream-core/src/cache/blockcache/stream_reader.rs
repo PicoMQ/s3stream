@@ -13,7 +13,8 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::Mutex as TokioMutex;
 
-use s3stream_object::{DataBlockIndex, NOOP_OFFSET, S3ObjectMetadata};
+use s3stream_codec::DataBlockIndex;
+use s3stream_object::{NOOP_OFFSET, S3ObjectMetadata};
 
 use crate::api::StreamError;
 use crate::api::results::CacheAccessType;

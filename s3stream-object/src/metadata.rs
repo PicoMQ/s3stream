@@ -1,6 +1,8 @@
 //! Object metadata types shared between the engine and the metadata plane.
 //!
 
+use s3stream_codec::{DEFAULT_NAMESPACE, gen_object_key};
+
 /// Sentinel ids/offsets.
 pub const NOOP_OBJECT_ID: u64 = u64::MAX;
 pub const NOOP_OFFSET: u64 = u64::MAX;
@@ -87,28 +89,6 @@ impl S3ObjectMetadata {
     }
 }
 
-/// The namespace baked into object keys. Hosts override it per call via
-/// `gen_object_key_in`. There is no global mutable state.
-pub const DEFAULT_NAMESPACE: &str = "DEFAULT";
-
-/// Generate the storage key for a committed object (default namespace).
-pub fn gen_object_key(version: u8, object_id: u64) -> String {
-    gen_object_key_in(version, DEFAULT_NAMESPACE, object_id)
-}
-
-/// Generate the storage key for a committed object in `namespace`.
-///
-/// `reverse(format("%08x", objectId)) + "/" + namespace + "/" + objectId`.
-/// whole hex string is reversed. Verified against `keys/object_keys.json` fixtures.
-pub fn gen_object_key_in(version: u8, namespace: &str, object_id: u64) -> String {
-    assert_eq!(
-        version, 0,
-        "only key scheme v0 exists (Java throws on others)"
-    );
-    let hex: String = format!("{object_id:08x}").chars().rev().collect();
-    format!("{hex}/{namespace}/{object_id}")
-}
-
 /// Storage key of a node's persisted sparse range index (default namespace).
 pub fn gen_index_key(version: u8, node_id: u64) -> String {
     gen_index_key_in(version, DEFAULT_NAMESPACE, node_id)
@@ -132,24 +112,6 @@ fn java_string_hash(s: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Keys must match Java `ObjectUtils.genKey` byte-for-byte.
-    /// Fixtures: conformance/fixtures/keys/object_keys.json.
-    #[test]
-    fn object_keys_match_java() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../conformance/fixtures/keys/object_keys.json");
-        let json = std::fs::read_to_string(path).expect("run conformance/generator first");
-        let cases: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let cases = cases.as_array().unwrap();
-        assert!(!cases.is_empty());
-        for case in cases {
-            let namespace = case["namespace"].as_str().unwrap();
-            let object_id = case["object_id"].as_u64().unwrap();
-            let expected = case["key"].as_str().unwrap();
-            assert_eq!(gen_object_key_in(0, namespace, object_id), expected);
-        }
-    }
 
     /// Bit packing must match Java ObjectAttributes exactly.
     #[test]

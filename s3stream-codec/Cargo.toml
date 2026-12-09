@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Record codec and WAL record framing for s3stream"
+description = "Record codec, WAL record framing and object format for s3stream"
 repository.workspace = true
 
 [dependencies]

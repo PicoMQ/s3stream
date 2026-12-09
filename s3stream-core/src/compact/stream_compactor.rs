@@ -8,13 +8,13 @@
 
 use std::sync::Arc;
 
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 
+use s3stream_codec::{DataBlockIndex, FOOTER_SIZE, Footer, gen_object_key};
 use s3stream_object::composite::{CompositeObjectReader, CompositeObjectWriter};
 use s3stream_object::{
-    DataBlockIndex, FOOTER_MAGIC, FOOTER_SIZE, NOOP_OBJECT_ID, NOOP_OFFSET, ObjectPath,
-    ObjectReader, ObjectStorage, ReadOptions, S3ObjectMetadata, ThrottleStrategy, WriteOptions,
-    gen_object_key,
+    NOOP_OBJECT_ID, NOOP_OFFSET, ObjectPath, ObjectReader, ObjectStorage, ReadOptions,
+    S3ObjectMetadata, ThrottleStrategy, WriteOptions,
 };
 
 use crate::api::StreamError;
@@ -301,10 +301,11 @@ impl StreamObjectCompactor {
         let index_size = indexes.len();
         let mut tail = indexes;
         tail.reserve(FOOTER_SIZE);
-        tail.put_u64(next_block_position);
-        tail.put_u32(index_size as u32);
-        tail.put_bytes(0, 40 - 8 - 4);
-        tail.put_u64(FOOTER_MAGIC);
+        Footer {
+            index_position: next_block_position,
+            index_size: index_size as u32,
+        }
+        .encode(&mut tail);
         object_size += tail.len() as u64;
         writer.write(tail.freeze()).await?;
         let result = writer.finish().await?;

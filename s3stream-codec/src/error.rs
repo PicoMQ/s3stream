@@ -14,4 +14,7 @@ pub enum CodecError {
 
     #[error("crc mismatch: expected {expected:#010x}, computed {computed:#010x}")]
     CrcMismatch { expected: u32, computed: u32 },
+
+    #[error("invalid object format: {reason}")]
+    InvalidFormat { reason: String },
 }
