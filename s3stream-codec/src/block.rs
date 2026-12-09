@@ -8,19 +8,19 @@ pub const DATA_BLOCK_DEFAULT_FLAG: u8 = 0x02;
 pub const BLOCK_HEADER_SIZE: usize = 10;
 
 pub fn encode_data_block(records: &[StreamRecordBatch]) -> Result<Bytes, CodecError> {
-    assert!(!records.is_empty(), "data block must contain records");
-    let too_large = || CodecError::InvalidFormat {
-        reason: "data block exceeds u32 length".into(),
-    };
+    if records.is_empty() {
+        return Err(CodecError::EmptyBlock);
+    }
     let block_len = records
         .iter()
         .try_fold(BLOCK_HEADER_SIZE, |total, r| {
             total.checked_add(r.encoded().len())
         })
-        .ok_or_else(too_large)?;
-    let data_length = u32::try_from(block_len - BLOCK_HEADER_SIZE).map_err(|_| too_large())?;
-    let record_count = u32::try_from(records.len()).map_err(|_| CodecError::InvalidFormat {
-        reason: format!("data block record count {} exceeds u32", records.len()),
+        .ok_or(CodecError::BlockTooLarge { len: usize::MAX })?;
+    let data_length = u32::try_from(block_len - BLOCK_HEADER_SIZE)
+        .map_err(|_| CodecError::BlockTooLarge { len: block_len })?;
+    let record_count = u32::try_from(records.len()).map_err(|_| CodecError::TooManyRecords {
+        count: records.len(),
     })?;
 
     let mut buf = BytesMut::with_capacity(block_len);
@@ -39,18 +39,14 @@ pub fn decode_data_block(block: &Bytes) -> Result<Vec<StreamRecordBatch>, CodecE
     let mut buf = block.clone();
     while !buf.is_empty() {
         if buf.len() < BLOCK_HEADER_SIZE {
-            return Err(CodecError::InvalidFormat {
-                reason: format!(
-                    "data block header needs {BLOCK_HEADER_SIZE} bytes, have {}",
-                    buf.len()
-                ),
+            return Err(CodecError::TruncatedBlock {
+                need: BLOCK_HEADER_SIZE,
+                have: buf.len(),
             });
         }
         let magic = buf[0];
         if magic != DATA_BLOCK_MAGIC {
-            return Err(CodecError::InvalidFormat {
-                reason: format!("data block magic mismatch: {magic:#x}"),
-            });
+            return Err(CodecError::BlockMagic { actual: magic });
         }
         let record_count = u32::from_be_bytes(buf[2..6].try_into().unwrap());
         let data_length = u32::from_be_bytes(buf[6..10].try_into().unwrap());
@@ -58,10 +54,9 @@ pub fn decode_data_block(block: &Bytes) -> Result<Vec<StreamRecordBatch>, CodecE
         let data_length = usize::try_from(data_length)
             .ok()
             .filter(|&length| length <= available)
-            .ok_or_else(|| CodecError::InvalidFormat {
-                reason: format!(
-                    "data block truncated: need {data_length} data bytes, have {available}"
-                ),
+            .ok_or(CodecError::TruncatedBlock {
+                need: usize::try_from(data_length).unwrap_or(usize::MAX),
+                have: available,
             })?;
 
         buf.advance(BLOCK_HEADER_SIZE);
@@ -70,9 +65,7 @@ pub fn decode_data_block(block: &Bytes) -> Result<Vec<StreamRecordBatch>, CodecE
             records.push(StreamRecordBatch::parse(&mut data)?);
         }
         if !data.is_empty() {
-            return Err(CodecError::InvalidFormat {
-                reason: format!("{} trailing bytes after records in data block", data.len()),
-            });
+            return Err(CodecError::TrailingBytes { count: data.len() });
         }
     }
     Ok(records)

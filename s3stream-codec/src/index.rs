@@ -35,12 +35,7 @@ impl DataBlockIndex {
 
     pub fn decode(block_id: i32, buf: &[u8]) -> Result<Self, CodecError> {
         if buf.len() < BLOCK_INDEX_SIZE {
-            return Err(CodecError::InvalidFormat {
-                reason: format!(
-                    "index entry needs {BLOCK_INDEX_SIZE} bytes, have {}",
-                    buf.len()
-                ),
-            });
+            return Err(CodecError::ShortIndexEntry { have: buf.len() });
         }
         Ok(Self {
             block_id,
@@ -56,12 +51,7 @@ impl DataBlockIndex {
 
 pub fn decode_index(data: &[u8]) -> Result<Vec<DataBlockIndex>, CodecError> {
     if !data.len().is_multiple_of(BLOCK_INDEX_SIZE) {
-        return Err(CodecError::InvalidFormat {
-            reason: format!(
-                "index block length {} not a multiple of {BLOCK_INDEX_SIZE}",
-                data.len()
-            ),
-        });
+        return Err(CodecError::MisalignedIndex { len: data.len() });
     }
 
     let mut entries = Vec::with_capacity(data.len() / BLOCK_INDEX_SIZE);

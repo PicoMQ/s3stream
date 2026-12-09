@@ -228,11 +228,7 @@ impl ObjectWriter {
         let index_size = index_buf.len();
         tail.put_slice(&index_buf);
 
-        Footer {
-            index_position,
-            index_size: index_size as u32,
-        }
-        .encode(&mut tail);
+        Footer::new(index_position, index_size)?.encode(&mut tail);
 
         self.writer.write(tail.freeze()).await?;
         self.object_size = index_position + index_size as u64 + FOOTER_SIZE as u64;

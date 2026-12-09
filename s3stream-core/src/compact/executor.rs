@@ -13,8 +13,8 @@ use bytes::{Bytes, BytesMut};
 
 use s3stream_codec::{BLOCK_INDEX_SIZE, DataBlockIndex, FOOTER_SIZE, Footer, gen_object_key};
 use s3stream_object::{
-    MultipartWriter, ObjectReader, ObjectStorage, ReadOptions, S3ObjectMetadata, ThrottleStrategy,
-    WriteOptions,
+    MultipartWriter, ObjectError, ObjectReader, ObjectStorage, ReadOptions, S3ObjectMetadata,
+    ThrottleStrategy, WriteOptions,
 };
 
 use crate::api::StreamError;
@@ -255,11 +255,9 @@ impl DataBlockWriter {
         for index in &indices {
             index.encode(&mut tail);
         }
-        Footer {
-            index_position,
-            index_size: index_size as u32,
-        }
-        .encode(&mut tail);
+        Footer::new(index_position, index_size)
+            .map_err(ObjectError::from)?
+            .encode(&mut tail);
         self.writer.write(tail.freeze()).await?;
         let result = self.writer.finish().await?;
         self.size = index_position + index_size as u64 + FOOTER_SIZE as u64;

@@ -12,6 +12,16 @@ pub struct Footer {
 }
 
 impl Footer {
+    pub fn new(index_position: u64, index_size: usize) -> Result<Self, CodecError> {
+        let index_size =
+            u32::try_from(index_size).map_err(|_| CodecError::IndexTooLarge { len: index_size })?;
+
+        Ok(Self {
+            index_position,
+            index_size,
+        })
+    }
+
     pub fn encode(&self, buf: &mut BytesMut) {
         buf.put_u64(self.index_position);
         buf.put_u32(self.index_size);
@@ -21,15 +31,11 @@ impl Footer {
 
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
         if buf.len() != FOOTER_SIZE {
-            return Err(CodecError::InvalidFormat {
-                reason: format!("footer is {} bytes, expected {FOOTER_SIZE}", buf.len()),
-            });
+            return Err(CodecError::FooterLength { len: buf.len() });
         }
         let magic = u64::from_be_bytes(buf[40..48].try_into().unwrap());
         if magic != FOOTER_MAGIC {
-            return Err(CodecError::InvalidFormat {
-                reason: format!("footer magic mismatch: {magic:#x}"),
-            });
+            return Err(CodecError::FooterMagic { actual: magic });
         }
         Ok(Self {
             index_position: u64::from_be_bytes(buf[0..8].try_into().unwrap()),

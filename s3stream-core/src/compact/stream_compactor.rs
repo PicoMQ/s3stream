@@ -13,7 +13,7 @@ use bytes::BytesMut;
 use s3stream_codec::{DataBlockIndex, FOOTER_SIZE, Footer, gen_object_key};
 use s3stream_object::composite::{CompositeObjectReader, CompositeObjectWriter};
 use s3stream_object::{
-    NOOP_OBJECT_ID, NOOP_OFFSET, ObjectPath, ObjectReader, ObjectStorage, ReadOptions,
+    NOOP_OBJECT_ID, NOOP_OFFSET, ObjectError, ObjectPath, ObjectReader, ObjectStorage, ReadOptions,
     S3ObjectMetadata, ThrottleStrategy, WriteOptions,
 };
 
@@ -301,11 +301,9 @@ impl StreamObjectCompactor {
         let index_size = indexes.len();
         let mut tail = indexes;
         tail.reserve(FOOTER_SIZE);
-        Footer {
-            index_position: next_block_position,
-            index_size: index_size as u32,
-        }
-        .encode(&mut tail);
+        Footer::new(next_block_position, index_size)
+            .map_err(ObjectError::from)?
+            .encode(&mut tail);
         object_size += tail.len() as u64;
         writer.write(tail.freeze()).await?;
         let result = writer.finish().await?;

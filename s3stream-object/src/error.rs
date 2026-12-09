@@ -31,7 +31,19 @@ pub enum ObjectError {
 impl From<CodecError> for ObjectError {
     fn from(error: CodecError) -> Self {
         match error {
-            CodecError::InvalidFormat { reason } => ObjectError::InvalidFormat { reason },
+            CodecError::EmptyBlock
+            | CodecError::BlockTooLarge { .. }
+            | CodecError::TooManyRecords { .. }
+            | CodecError::BlockMagic { .. }
+            | CodecError::TruncatedBlock { .. }
+            | CodecError::TrailingBytes { .. }
+            | CodecError::ShortIndexEntry { .. }
+            | CodecError::MisalignedIndex { .. }
+            | CodecError::IndexTooLarge { .. }
+            | CodecError::FooterLength { .. }
+            | CodecError::FooterMagic { .. } => ObjectError::InvalidFormat {
+                reason: error.to_string(),
+            },
             error => ObjectError::Codec(error),
         }
     }
