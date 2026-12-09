@@ -3,10 +3,8 @@
 //! `utils.biniarysearch.IndexBlockOrderedBytes`.
 //! Specification: `specification/object-format.md` (index block section).
 
-use bytes::{Bytes, BytesMut};
-use s3stream_codec::{
-    BLOCK_HEADER_SIZE, BLOCK_INDEX_SIZE, DataBlockIndex, HEADER_SIZE, decode_index,
-};
+use bytes::Bytes;
+use s3stream_codec::{BLOCK_HEADER_SIZE, DataBlockIndex, HEADER_SIZE, decode_index};
 
 use crate::error::ObjectError;
 use crate::metadata::NOOP_OFFSET;
@@ -40,14 +38,6 @@ impl IndexBlock {
     }
 
     /// Serialize all entries (writer side / composite objects).
-    pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(self.entries.len() * BLOCK_INDEX_SIZE);
-        for entry in &self.entries {
-            entry.encode(&mut buf);
-        }
-        buf.freeze()
-    }
-
     pub fn from_entries(entries: Vec<DataBlockIndex>) -> Self {
         Self { entries }
     }
