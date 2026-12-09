@@ -1819,7 +1819,6 @@ dependencies = [
  "bytes",
  "futures",
  "hex",
- "libc",
  "md-5",
  "proptest",
  "rustix",

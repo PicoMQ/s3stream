@@ -7,7 +7,7 @@ use md5::{Digest, Md5};
 
 use s3stream_object::ObjectInfo;
 
-use crate::bulk::{BULK_HEADER_SIZE_V0, TRIM_OFFSET_NONE};
+use crate::bulk::BULK_HEADER_SIZE_V0;
 
 /// WAL data files align to 64 MiB boundaries.
 pub const DATA_FILE_ALIGN_SIZE: u64 = 64 * 1024 * 1024;
@@ -158,8 +158,6 @@ pub fn floor_align_offset(offset: u64) -> u64 {
 pub fn ceil_align_offset(offset: u64) -> u64 {
     offset.div_ceil(DATA_FILE_ALIGN_SIZE) * DATA_FILE_ALIGN_SIZE
 }
-
-const _: () = assert!(TRIM_OFFSET_NONE == -1);
 
 #[cfg(test)]
 mod tests {

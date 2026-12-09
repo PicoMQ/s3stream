@@ -14,10 +14,9 @@ use s3stream_codec::{
 use crate::{RecordOffset, RecoverResult, WalError};
 
 pub const BULK_HEADER_MAGIC_V0: u32 = 0x1234_5678;
-pub const BULK_HEADER_SIZE_V0: usize = 4 + 8 + 8 + 8 + 4 + 8; // 40
+pub const BULK_HEADER_SIZE_V0: usize = 4 + 8 + 8 + 8 + 4 + 8;
 pub const BULK_HEADER_MAGIC_V1: u32 = 0xEDCB_A987;
-pub const BULK_HEADER_SIZE_V1: usize = BULK_HEADER_SIZE_V0 + 8; // 48: + trimOffset
-pub const MAX_BULK_HEADER_SIZE: usize = BULK_HEADER_SIZE_V1;
+pub const BULK_HEADER_SIZE_V1: usize = BULK_HEADER_SIZE_V0 + 8;
 
 /// Trim offset value meaning "never trimmed". V0 headers always report `-1`.
 pub const TRIM_OFFSET_NONE: i64 = -1;
@@ -248,14 +247,13 @@ mod tests {
 
     #[test]
     fn v0_parses_with_no_trim_offset() {
-        // Hand-build a v0 header.
         let mut buf = Vec::new();
         buf.extend_from_slice(&BULK_HEADER_MAGIC_V0.to_be_bytes());
-        buf.extend_from_slice(&123u64.to_be_bytes()); // start offset
-        buf.extend_from_slice(&456u64.to_be_bytes()); // body length
-        buf.extend_from_slice(&0u64.to_be_bytes()); // sticky
-        buf.extend_from_slice(&9u32.to_be_bytes()); // node id
-        buf.extend_from_slice(&2u64.to_be_bytes()); // epoch
+        buf.extend_from_slice(&123u64.to_be_bytes());
+        buf.extend_from_slice(&456u64.to_be_bytes());
+        buf.extend_from_slice(&0u64.to_be_bytes());
+        buf.extend_from_slice(&9u32.to_be_bytes());
+        buf.extend_from_slice(&2u64.to_be_bytes());
         let parsed = BulkHeader::unmarshal(&buf).unwrap();
         assert_eq!(parsed.magic, BULK_HEADER_MAGIC_V0);
         assert_eq!(parsed.size(), BULK_HEADER_SIZE_V0);
@@ -375,7 +373,6 @@ mod tests {
                 1 => {
                     assert_eq!(parsed.magic, BULK_HEADER_MAGIC_V1);
                     assert_eq!(parsed.trim_offset, case["trim_offset"].as_i64().unwrap());
-                    // Re-marshal must be byte-identical to Java for v1 (the write path).
                     assert_eq!(parsed.marshal().as_ref(), golden.as_slice());
                 }
                 other => panic!("unknown version {other}"),

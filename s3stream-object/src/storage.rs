@@ -242,10 +242,15 @@ impl IdUri {
             })
     }
 
-    pub fn extension_bool(&self, key: &str, default: bool) -> bool {
-        self.extension_str(key)
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(default)
+    pub fn extension_bool(&self, key: &str, default: bool) -> Result<bool, ObjectError> {
+        match self.extension_str(key) {
+            None => Ok(default),
+            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+            Some(value) => Err(ObjectError::InvalidFormat {
+                reason: format!("IdURI parameter {key} is not true or false: {value:?}"),
+            }),
+        }
     }
 }
 
@@ -279,11 +284,11 @@ impl ObjectStoreAdapter {
     pub fn from_bucket_uri(uri: &str) -> Result<Self, ObjectError> {
         let uri = IdUri::parse(uri)?;
         let inner: std::sync::Arc<dyn object_store::ObjectStore> = match uri.protocol.as_str() {
-            "s3" => std::sync::Arc::new(s3_builder(&uri).build().map_err(ObjectError::Backend)?),
+            "s3" => std::sync::Arc::new(s3_builder(&uri)?.build().map_err(ObjectError::Backend)?),
             "file" => std::sync::Arc::new(
                 object_store::local::LocalFileSystem::new_with_prefix(&uri.path)
                     .map_err(ObjectError::Backend)?
-                    .with_fsync(fsync_enabled(&uri)?),
+                    .with_fsync(uri.extension_bool("fsync", true)?),
             ),
             "mem" => std::sync::Arc::new(object_store::memory::InMemory::new()),
             other => {
@@ -307,24 +312,13 @@ impl ObjectStoreAdapter {
     }
 }
 
-fn fsync_enabled(uri: &IdUri) -> Result<bool, ObjectError> {
-    match uri.extension_str("fsync") {
-        None => Ok(true),
-        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
-        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-        Some(other) => Err(ObjectError::InvalidFormat {
-            reason: format!("fsync must be true or false, not {other}"),
-        }),
-    }
-}
-
 /// AWS directory bucket names carry this reserved suffix
 /// (`{base}--{zone-id}--x-s3`). Standard buckets cannot use it, so it is a
 /// safe signal to switch to S3 Express session auth, matching AWS SDK
 /// behavior. `s3Express=true` forces it explicitly.
 const S3_EXPRESS_BUCKET_SUFFIX: &str = "--x-s3";
 
-fn s3_builder(uri: &IdUri) -> object_store::aws::AmazonS3Builder {
+fn s3_builder(uri: &IdUri) -> Result<object_store::aws::AmazonS3Builder, ObjectError> {
     let mut builder = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(&uri.path);
     if let Some(region) = uri.extension_str("region") {
         builder = builder.with_region(region);
@@ -335,13 +329,13 @@ fn s3_builder(uri: &IdUri) -> object_store::aws::AmazonS3Builder {
             builder = builder.with_allow_http(true);
         }
     }
-    if uri.extension_bool("pathStyle", false) {
+    if uri.extension_bool("pathStyle", false)? {
         builder = builder.with_virtual_hosted_style_request(false);
     }
-    if uri.extension_bool("s3Express", false) || uri.path.ends_with(S3_EXPRESS_BUCKET_SUFFIX) {
+    if uri.extension_bool("s3Express", false)? || uri.path.ends_with(S3_EXPRESS_BUCKET_SUFFIX) {
         builder = builder.with_s3_express(true);
     }
-    builder
+    Ok(builder)
 }
 
 /// Multipart writer over `object_store::MultipartUpload`.
@@ -633,7 +627,7 @@ mod tests {
 
     #[test]
     fn fsync_is_on_for_a_file_bucket_unless_the_uri_turns_it_off() {
-        let fsync = |uri: &str| fsync_enabled(&IdUri::parse(uri).unwrap());
+        let fsync = |uri: &str| IdUri::parse(uri).unwrap().extension_bool("fsync", true);
 
         assert!(fsync("1@file:///tmp/bucket").unwrap());
         assert!(fsync("1@file:///tmp/bucket?fsync=true").unwrap());
@@ -672,7 +666,7 @@ mod tests {
     #[test]
     fn s3_express_enabled_by_param() {
         let uri = IdUri::parse("0@s3://my-bucket?region=us-east-1&s3Express=true").unwrap();
-        let builder = s3_builder(&uri);
+        let builder = s3_builder(&uri).unwrap();
         assert_eq!(
             builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Express),
             Some("true".into())
@@ -686,7 +680,7 @@ mod tests {
     #[test]
     fn s3_express_enabled_by_directory_bucket_name() {
         let uri = IdUri::parse("0@s3://my-wal--use1-az4--x-s3?region=us-east-1").unwrap();
-        let builder = s3_builder(&uri);
+        let builder = s3_builder(&uri).unwrap();
         assert_eq!(
             builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Express),
             Some("true".into())
@@ -699,7 +693,7 @@ mod tests {
             "0@s3://my-bucket?region=us-east-1&endpoint=http://127.0.0.1:9000&pathStyle=true",
         )
         .unwrap();
-        let builder = s3_builder(&uri);
+        let builder = s3_builder(&uri).unwrap();
         let express = builder
             .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Express)
             .unwrap_or_else(|| "false".into());
@@ -721,7 +715,7 @@ mod tests {
         assert_eq!(uri.path, "my-bucket");
         assert_eq!(uri.extension_str("region"), Some("us-east-1"));
         assert_eq!(uri.extension_str("endpoint"), Some("http://127.0.0.1:9000"));
-        assert!(uri.extension_bool("pathStyle", false));
+        assert!(uri.extension_bool("pathStyle", false).unwrap());
 
         assert!(IdUri::parse("no-id-here").is_err());
         assert!(IdUri::parse("x@s3://b").is_err());
