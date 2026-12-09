@@ -309,10 +309,7 @@ impl S3Storage {
                     if inner.shutdown.load(Ordering::Acquire) {
                         return;
                     }
-                    drop(inner.lazy_upload(LazyCommit {
-                        lazy_linger_ms: interval_ms,
-                        await_trim: false,
-                    }));
+                    inner.maybe_force_upload();
                 }
             }));
         }
@@ -1166,6 +1163,30 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("WAL not trimmed empty within 2s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_upload_interval_uploads_a_record_within_one_interval() {
+        let interval = Duration::from_millis(1_000);
+        let h = harness(S3StorageConfig {
+            wal_upload_interval_ms: 1_000,
+            ..S3StorageConfig::test_defaults()
+        });
+        h.storage.startup().await.unwrap();
+        let stream = open_stream(&h.manager).await;
+        let appended = tokio::time::Instant::now();
+
+        h.storage
+            .append(AppendContext::default(), record(stream, 0, 1, &[1; 64]))
+            .await
+            .unwrap();
+        assert_wal_drained(&*h.wal).await;
+
+        assert!(
+            appended.elapsed() <= interval + Duration::from_millis(200),
+            "uploaded {:?} after the append",
+            appended.elapsed()
+        );
     }
 
     /// End-to-end: append -> read (LogCache hit) -> force upload -> read (block path).
