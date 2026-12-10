@@ -1,9 +1,7 @@
 //! Object WAL write path: batch accumulation and pipelined PUTs with in-order confirm.
-//!   submission order. After each completed batch the reservation lease is re-verified
-//! await), spawned tokio tasks for uploads and per-bulk timers, an mpsc-driven single
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -16,7 +14,7 @@ use s3stream_object::{ObjectPath, ObjectStorage, WriteOptions};
 use crate::{AppendListener, AppendResult, OpenMode, PendingAppend, RecordOffset, WalError};
 
 use super::config::ObjectWalConfig;
-use super::header::{TRIM_OFFSET_NONE, WalObjectHeader};
+use super::header::WalObjectHeader;
 use super::keys::{
     DATA_FILE_ALIGN_SIZE, TRIM_RECORD_SENTINEL, WalObject, ceil_align_offset, node_prefix,
 };
@@ -32,6 +30,11 @@ struct PendingRecord {
     /// Logical WAL offset, assigned when the bulk payload is built.
     offset: u64,
     ack: oneshot::Sender<Result<AppendResult, WalError>>,
+}
+
+enum Mark {
+    Covered,
+    Submitted(PendingAppend),
 }
 
 /// The accumulating (or sealed-but-not-yet-uploading) batch.
@@ -69,6 +72,7 @@ struct WriterState {
     last_inactive_complete: Option<watch::Receiver<bool>>,
     waiting: VecDeque<Bulk>,
     uploading: VecDeque<UploadingBulk>,
+    trim_offset: Option<u64>,
 }
 
 struct Inner {
@@ -83,12 +87,11 @@ struct Inner {
     object_data_bytes: AtomicU64,
     next_offset: AtomicU64,
     flushed_offset: AtomicU64,
-    trim_offset: AtomicI64,
     closed: AtomicBool,
     fenced: AtomicBool,
 
     callback_tx: mpsc::UnboundedSender<()>,
-    completed_trim_tx: watch::Sender<i64>,
+    completed_trim_tx: watch::Sender<Option<u64>>,
 
     /// Chosen as min(10 ms, batch interval).
     min_bulk_upload_interval: Duration,
@@ -112,7 +115,7 @@ impl ObjectWalWriter {
         let object_prefix = format!("{prefix}{}/wal/", config.epoch);
         let min_bulk_upload_interval = Duration::from_millis(10).min(config.batch_interval);
         let (callback_tx, callback_rx) = mpsc::unbounded_channel();
-        let (completed_trim_tx, _) = watch::channel(TRIM_OFFSET_NONE);
+        let (completed_trim_tx, _) = watch::channel(None);
         let inner = Arc::new(Inner {
             config,
             storage,
@@ -127,12 +130,12 @@ impl ObjectWalWriter {
                 last_inactive_complete: None,
                 waiting: VecDeque::new(),
                 uploading: VecDeque::new(),
+                trim_offset: None,
             }),
             buffered_data_bytes: AtomicU64::new(0),
             object_data_bytes: AtomicU64::new(0),
             next_offset: AtomicU64::new(0),
             flushed_offset: AtomicU64::new(0),
-            trim_offset: AtomicI64::new(TRIM_OFFSET_NONE),
             closed: AtomicBool::new(true),
             fenced: AtomicBool::new(false),
             callback_tx,
@@ -334,35 +337,41 @@ impl ObjectWalWriter {
     }
 
     pub async fn trim(&self, offset: RecordOffset) -> Result<(), WalError> {
-        self.trim0(offset.offset as i64).await
+        match self.mark(offset.offset)? {
+            Mark::Covered => self.covered(offset.offset).await,
+            Mark::Submitted(marker) => {
+                marker.durable.await?;
+                self.release(offset.offset).await;
+                Ok(())
+            }
+        }
     }
 
     pub async fn reset(&self) -> Result<(), WalError> {
-        let next_offset = self.inner.next_offset.load(Ordering::SeqCst);
-        if next_offset == 0 {
+        let Some(last) = self.inner.next_offset.load(Ordering::SeqCst).checked_sub(1) else {
             return Ok(());
+        };
+
+        match self.mark(last)? {
+            Mark::Covered => self.covered(last).await,
+            Mark::Submitted(marker) => {
+                self.flush().await?;
+                marker.durable.await?;
+                self.release(last).await;
+                Ok(())
+            }
         }
-        self.trim0(next_offset as i64 - 1).await
     }
 
-    pub async fn trim0(&self, inclusive_trim_record_offset: i64) -> Result<(), WalError> {
-        let inner = &self.inner;
+    fn mark(&self, inclusive_trim_record_offset: u64) -> Result<Mark, WalError> {
         self.check_status()?;
 
         {
-            let _state = inner.state.lock().expect("writer state poisoned");
-            if inner.trim_offset.load(Ordering::SeqCst) >= inclusive_trim_record_offset {
-                drop(_state);
-                // (which covers at least this offset) completes.
-                let mut rx = inner.completed_trim_tx.subscribe();
-                while *rx.borrow() < inclusive_trim_record_offset {
-                    rx.changed().await.map_err(|_| WalError::Shutdown)?;
-                }
-                return Ok(());
+            let mut state = self.inner.state.lock().expect("writer state poisoned");
+            if state.trim_offset >= Some(inclusive_trim_record_offset) {
+                return Ok(Mark::Covered);
             }
-            inner
-                .trim_offset
-                .store(inclusive_trim_record_offset, Ordering::SeqCst);
+            state.trim_offset = Some(inclusive_trim_record_offset);
         }
 
         let fake = StreamRecordBatch::new(
@@ -372,7 +381,20 @@ impl ObjectWalWriter {
             0,
             Bytes::new(),
         );
-        self.append(fake).await?;
+        Ok(Mark::Submitted(self.submit(fake)?))
+    }
+
+    async fn covered(&self, inclusive_trim_record_offset: u64) -> Result<(), WalError> {
+        let mut completed = self.inner.completed_trim_tx.subscribe();
+        completed
+            .wait_for(|completed| *completed >= Some(inclusive_trim_record_offset))
+            .await
+            .map_err(|_| WalError::Shutdown)?;
+        Ok(())
+    }
+
+    async fn release(&self, inclusive_trim_record_offset: u64) {
+        let inner = &self.inner;
 
         let (delete_list, deleted_size) = {
             let mut state = inner.state.lock().expect("writer state poisoned");
@@ -383,7 +405,7 @@ impl ObjectWalWriter {
             {
                 let covered: Vec<u64> = state
                     .last_record_offset_to_object
-                    .range(..=(inclusive_trim_record_offset.max(0) as u64))
+                    .range(..=inclusive_trim_record_offset)
                     .map(|(k, _)| *k)
                     .collect();
                 for key in covered {
@@ -407,7 +429,7 @@ impl ObjectWalWriter {
                 let bound = state.previous_objects.len() - usize::from(skip_the_last_object);
                 let mut count = 0;
                 for object in state.previous_objects.iter().take(bound) {
-                    if object.end_offset as i64 > inclusive_trim_record_offset {
+                    if object.end_offset > inclusive_trim_record_offset {
                         break;
                     }
                     deleted_size += object.size;
@@ -437,10 +459,9 @@ impl ObjectWalWriter {
             });
         }
 
-        inner.completed_trim_tx.send_modify(|v| {
-            *v = (*v).max(inclusive_trim_record_offset);
+        inner.completed_trim_tx.send_modify(|completed| {
+            *completed = (*completed).max(Some(inclusive_trim_record_offset));
         });
-        Ok(())
     }
 
     pub fn object_list(&self) -> Result<Vec<WalObject>, WalError> {
@@ -571,12 +592,17 @@ async fn upload_bulk(
     let mut last_record_offset = next_offset;
     let data_length: u64 = records.iter().map(|r| r.size).sum();
 
+    let trim_offset = inner
+        .state
+        .lock()
+        .expect("writer state poisoned")
+        .trim_offset;
     let header = WalObjectHeader::v1(
         base_offset,
         data_length,
         inner.config.node_id,
         inner.config.epoch,
-        inner.trim_offset.load(Ordering::SeqCst),
+        trim_offset,
     );
     let mut payload = BytesMut::with_capacity(header.size() + data_length as usize);
     payload.put(header.marshal());
@@ -791,7 +817,7 @@ mod tests {
             .unwrap();
         let header = WalObjectHeader::unmarshal(&bytes).unwrap();
         assert_eq!(header.start_offset, 0);
-        assert_eq!(header.trim_offset, TRIM_OFFSET_NONE);
+        assert_eq!(header.trim_offset, None);
         assert_eq!(
             header.body_length as usize,
             bytes.len() - WAL_HEADER_SIZE_V1
@@ -905,6 +931,37 @@ mod tests {
         let before = writer.object_list().unwrap().len();
         writer.trim(r3.record_offset).await.unwrap();
         assert_eq!(writer.object_list().unwrap().len(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_uploads_its_marker_without_waiting_for_the_batch_window() {
+        let storage = Arc::new(MemoryObjectStorage::new(0));
+        let writer = ObjectWalWriter::new(storage, test_config(60_000));
+        writer.start().await.unwrap();
+
+        let pending = writer.submit(record(1, 0, b"one")).unwrap();
+        writer.flush().await.unwrap();
+        pending.durable.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), writer.reset())
+            .await
+            .expect("reset must not wait for the batch window")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trim_waits_for_the_batch_window() {
+        let storage = Arc::new(MemoryObjectStorage::new(0));
+        let writer = ObjectWalWriter::new(storage, test_config(60_000));
+        writer.start().await.unwrap();
+
+        let pending = writer.submit(record(1, 0, b"one")).unwrap();
+        writer.flush().await.unwrap();
+        let appended = pending.durable.await.unwrap();
+
+        let trim =
+            tokio::time::timeout(Duration::from_secs(5), writer.trim(appended.record_offset));
+        assert!(trim.await.is_err());
     }
 
     #[tokio::test]
@@ -1060,10 +1117,12 @@ mod tests {
             );
         }
 
-        writer
-            .trim0(manifest["trim_at_offset"].as_i64().unwrap())
-            .await
-            .unwrap();
+        let trim_at = RecordOffset {
+            epoch: manifest["epoch"].as_u64().unwrap(),
+            offset: manifest["trim_at_offset"].as_u64().unwrap(),
+            size: 0,
+        };
+        writer.trim(trim_at).await.unwrap();
         writer.close().await;
 
         let puts = storage.puts.lock().unwrap();

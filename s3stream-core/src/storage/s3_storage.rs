@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use s3stream_codec::StreamRecordBatch;
@@ -66,9 +67,13 @@ impl S3StorageConfig {
     }
 }
 
+const MAX_CONCURRENT_RECOVERY_CLOSES: usize = 256;
+
+type Outcome = Result<(), Arc<StreamError>>;
+
 #[derive(Clone)]
 struct Completion {
-    tx: Arc<watch::Sender<Option<Result<(), String>>>>,
+    tx: Arc<watch::Sender<Option<Outcome>>>,
 }
 
 impl Completion {
@@ -83,7 +88,7 @@ impl Completion {
         completion
     }
 
-    fn complete(&self, result: Result<(), String>) {
+    fn complete(&self, result: Outcome) {
         self.tx.send_if_modified(|value| {
             if value.is_none() {
                 *value = Some(result);
@@ -94,13 +99,13 @@ impl Completion {
         });
     }
 
-    async fn wait(&self) -> Result<(), StreamError> {
+    async fn wait(&self) -> Outcome {
         let mut rx = self.tx.subscribe();
         let value = rx
             .wait_for(|value| value.is_some())
             .await
-            .map_err(|_| StreamError::Unexpected("completion dropped".into()))?;
-        value.clone().unwrap().map_err(StreamError::Unexpected)
+            .expect("the completion holds its sender");
+        value.clone().expect("waited for a result")
     }
 }
 
@@ -335,7 +340,7 @@ impl S3Storage {
     /// 2. iterate `wal.recover()`, keep only the continuous tail above each stream's
     ///    committed endOffset, grouped into bounded blocks (512 MiB)
     /// 3. upload each recovered block via a normal upload task
-    /// 4. `wal.reset()`, then `close_stream` for every opening stream
+    /// 4. `wal.reset()` and `close_stream` for every opening stream, concurrently
     pub async fn recover(
         config: &S3StorageConfig,
         wal: &dyn WriteAheadLog,
@@ -374,7 +379,7 @@ impl S3Storage {
         )
         .await?;
 
-        let reset = wal.reset();
+        let mut closes = Vec::with_capacity(streams.len());
         for stream in &streams {
             let new_end = stream_end_offsets.get(&stream.stream_id).copied();
             tracing::info!(
@@ -382,11 +387,16 @@ impl S3Storage {
                 ?new_end,
                 "recover try close stream"
             );
-            stream_manager
-                .close_stream(stream.stream_id, stream.epoch)
-                .await?;
+            closes.push(stream_manager.close_stream(stream.stream_id, stream.epoch));
         }
-        reset.await?;
+
+        let closes = futures::stream::iter(closes)
+            .buffer_unordered(MAX_CONCURRENT_RECOVERY_CLOSES)
+            .collect::<Vec<_>>();
+        let (closed, reset) = futures::future::join(closes, wal.reset()).await;
+
+        closed.into_iter().collect::<Result<Vec<()>, _>>()?;
+        reset?;
         Ok(())
     }
 
@@ -544,7 +554,7 @@ impl Storage for S3Storage {
                 .collect()
         };
         for cf in waits {
-            cf.wait().await?;
+            cf.wait().await.map_err(StreamError::Upload)?;
         }
         Ok(())
     }
@@ -795,11 +805,12 @@ impl StorageInner {
             }
         });
         async move {
-            if lazy.await_trim {
-                state.trim_cf.wait().await
+            let completion = if lazy.await_trim {
+                &state.trim_cf
             } else {
-                state.commit_cf.wait().await
-            }
+                &state.commit_cf
+            };
+            completion.wait().await.map_err(StreamError::Upload)
         }
     }
 
@@ -874,20 +885,20 @@ impl StorageInner {
             inflight.clone()
         };
         tokio::spawn(async move {
-            let mut commit_result: Result<(), String> = Ok(());
+            let mut commit_result = Ok(());
             for ctx in &inflight {
                 if let Err(e) = ctx.cf.wait().await {
-                    commit_result = Err(e.to_string());
+                    commit_result = Err(e);
                     break;
                 }
             }
             for task in &tasks {
                 task.commit_cf.complete(commit_result.clone());
             }
-            let mut trim_result: Result<(), String> = Ok(());
+            let mut trim_result = Ok(());
             for ctx in &inflight {
                 if let Err(e) = ctx.trim_cf.wait().await {
-                    trim_result = Err(e.to_string());
+                    trim_result = Err(e);
                     break;
                 }
             }
@@ -907,8 +918,8 @@ impl StorageInner {
             tracing::info!(?offset, "try trim WAL");
             let inner = Arc::clone(self);
             tokio::spawn(async move {
-                let result = inner.wal.trim(offset).await.map_err(|e| e.to_string());
-                cf.complete(result);
+                let result = inner.wal.trim(offset).await;
+                cf.complete(result.map_err(|e| Arc::new(e.into())));
             })
         } else {
             self.delay_trim_queue
@@ -926,8 +937,8 @@ impl StorageInner {
                     .pop_front();
                 if let Some((offset, cf)) = entry {
                     tracing::info!(?offset, "try trim WAL");
-                    let result = inner.wal.trim(offset).await.map_err(|e| e.to_string());
-                    cf.complete(result);
+                    let result = inner.wal.trim(offset).await;
+                    cf.complete(result.map_err(|e| Arc::new(e.into())));
                 }
             })
         };
@@ -944,8 +955,8 @@ impl StorageInner {
             queue.drain(..).collect()
         };
         for (offset, cf) in pending {
-            let result = self.wal.trim(offset).await.map_err(|e| e.to_string());
-            cf.complete(result);
+            let result = self.wal.trim(offset).await;
+            cf.complete(result.map_err(|e| Arc::new(e.into())));
         }
         let inflight: Vec<tokio::task::JoinHandle<()>> = {
             let mut tasks = self.inflight_trims.lock().expect("trim tasks poisoned");
@@ -969,8 +980,9 @@ async fn prepare_worker(
         };
         if let Err(e) = prepare_result {
             tracing::error!(error = %e, "unexpected exception when prepare stream set object");
-            context.cf.complete(Err(e.to_string()));
-            context.trim_cf.complete(Err("prepare failed".into()));
+            let failure = Arc::new(e);
+            context.cf.complete(Err(Arc::clone(&failure)));
+            context.trim_cf.complete(Err(failure));
             inner.remove_inflight(&context);
             continue;
         }
@@ -983,9 +995,7 @@ async fn prepare_worker(
                     let mut task = context.task.lock().await;
                     task.upload(object_storage).await
                 };
-                context
-                    .upload_done
-                    .complete(result.map_err(|e| e.to_string()));
+                context.upload_done.complete(result.map_err(Arc::new));
             });
         }
         let _ = inner.commit_tx.send(context);
@@ -996,25 +1006,20 @@ async fn commit_worker(
     weak: Weak<StorageInner>,
     mut rx: mpsc::UnboundedReceiver<Arc<TaskContext>>,
 ) {
-    let mut poisoned: Option<String> = None;
+    let mut poisoned: Option<Arc<StreamError>> = None;
     while let Some(context) = rx.recv().await {
         let Some(inner) = weak.upgrade() else { return };
         if let Some(reason) = &poisoned {
-            context.cf.complete(Err(reason.clone()));
-            context.trim_cf.complete(Err(reason.clone()));
+            context.cf.complete(Err(Arc::clone(reason)));
+            context.trim_cf.complete(Err(Arc::clone(reason)));
             inner.remove_inflight(&context);
             continue;
         }
         let result = async {
-            context
-                .upload_done
-                .wait()
-                .await
-                .map_err(|e| e.to_string())?;
+            context.upload_done.wait().await?;
+
             let mut task = context.task.lock().await;
-            task.commit(&*inner.object_manager)
-                .await
-                .map_err(|e| e.to_string())
+            task.commit(&*inner.object_manager).await.map_err(Arc::new)
         }
         .await;
         match result {
@@ -1031,8 +1036,8 @@ async fn commit_worker(
             }
             Err(reason) => {
                 tracing::error!(%reason, "[FATAL] commit stream set object failed; poisoning commit pipeline");
-                context.cf.complete(Err(reason.clone()));
-                context.trim_cf.complete(Err(reason.clone()));
+                context.cf.complete(Err(Arc::clone(&reason)));
+                context.trim_cf.complete(Err(Arc::clone(&reason)));
                 inner.remove_inflight(&context);
                 poisoned = Some(reason);
             }
@@ -1063,11 +1068,13 @@ pub fn continuous_check(records: &[StreamRecordBatch]) -> Result<(), StreamError
 mod tests {
     use super::*;
     use crate::cache::block_cache::DirectBlockCache;
+    use crate::manager::StreamMetadata;
     use crate::memory::MemoryMetadataManager;
     use bytes::Bytes;
     use futures::StreamExt;
     use s3stream_object::MemoryObjectStorage;
     use s3stream_wal::memory::MemoryWriteAheadLog;
+    use s3stream_wal::{AppendListener, PendingAppend, RecoverStream, WalMetadata};
 
     fn record(stream_id: u64, base_offset: u64, count: i32, payload: &[u8]) -> StreamRecordBatch {
         StreamRecordBatch::new(
@@ -1117,6 +1124,207 @@ mod tests {
             .await
             .unwrap();
         stream_id
+    }
+
+    const CLOSE_DELAY: Duration = Duration::from_millis(10);
+
+    const RESET_DELAY: Duration = Duration::from_millis(10);
+
+    struct DelayedCloses {
+        manager: Arc<MemoryMetadataManager>,
+        failing: Option<u64>,
+    }
+
+    #[async_trait]
+    impl StreamManager for DelayedCloses {
+        async fn get_opening_streams(&self) -> Result<Vec<StreamMetadata>, StreamError> {
+            self.manager.get_opening_streams().await
+        }
+
+        async fn get_streams(
+            &self,
+            stream_ids: &[u64],
+        ) -> Result<Vec<StreamMetadata>, StreamError> {
+            self.manager.get_streams(stream_ids).await
+        }
+
+        async fn create_stream(&self, tags: HashMap<String, String>) -> Result<u64, StreamError> {
+            self.manager.create_stream(tags).await
+        }
+
+        async fn open_stream(
+            &self,
+            stream_id: u64,
+            epoch: u64,
+            tags: HashMap<String, String>,
+        ) -> Result<StreamMetadata, StreamError> {
+            self.manager.open_stream(stream_id, epoch, tags).await
+        }
+
+        async fn trim_stream(
+            &self,
+            stream_id: u64,
+            epoch: u64,
+            new_start_offset: u64,
+        ) -> Result<(), StreamError> {
+            self.manager
+                .trim_stream(stream_id, epoch, new_start_offset)
+                .await
+        }
+
+        async fn close_stream(&self, stream_id: u64, epoch: u64) -> Result<(), StreamError> {
+            tokio::time::sleep(CLOSE_DELAY).await;
+
+            if self.failing == Some(stream_id) {
+                return Err(StreamError::Fenced { stream_id, epoch });
+            }
+            self.manager.close_stream(stream_id, epoch).await
+        }
+
+        async fn delete_stream(&self, stream_id: u64, epoch: u64) -> Result<(), StreamError> {
+            self.manager.delete_stream(stream_id, epoch).await
+        }
+    }
+
+    struct DelayedReset(MemoryWriteAheadLog);
+
+    #[async_trait]
+    impl WriteAheadLog for DelayedReset {
+        async fn start(&self) -> Result<(), WalError> {
+            self.0.start().await
+        }
+
+        async fn shutdown_gracefully(&self) {
+            self.0.shutdown_gracefully().await
+        }
+
+        fn metadata(&self) -> WalMetadata {
+            self.0.metadata()
+        }
+
+        fn uri(&self) -> &str {
+            self.0.uri()
+        }
+
+        fn submit(&self, record: StreamRecordBatch) -> Result<PendingAppend, WalError> {
+            self.0.submit(record)
+        }
+
+        fn set_append_listener(&self, listener: AppendListener) {
+            self.0.set_append_listener(listener)
+        }
+
+        async fn get(&self, offset: RecordOffset) -> Result<StreamRecordBatch, WalError> {
+            self.0.get(offset).await
+        }
+
+        async fn get_range(
+            &self,
+            start: RecordOffset,
+            end: RecordOffset,
+        ) -> Result<Vec<StreamRecordBatch>, WalError> {
+            self.0.get_range(start, end).await
+        }
+
+        fn confirm_offset(&self) -> RecordOffset {
+            self.0.confirm_offset()
+        }
+
+        fn recover(&self) -> RecoverStream {
+            self.0.recover()
+        }
+
+        async fn reset(&self) -> Result<(), WalError> {
+            tokio::time::sleep(RESET_DELAY).await;
+            self.0.reset().await
+        }
+
+        async fn trim(&self, offset: RecordOffset) -> Result<(), WalError> {
+            self.0.trim(offset).await
+        }
+    }
+
+    struct Recovered {
+        result: Result<(), StreamError>,
+        manager: Arc<MemoryMetadataManager>,
+        wal: DelayedReset,
+        streams: Vec<u64>,
+    }
+
+    async fn recover_open_streams(failing_close: Option<usize>) -> Recovered {
+        let manager = MemoryMetadataManager::new();
+        let mut streams = Vec::new();
+        for _ in 0..50 {
+            streams.push(open_stream(&manager).await);
+        }
+
+        let wal = DelayedReset(MemoryWriteAheadLog::new(1, 1));
+        wal.start().await.unwrap();
+        wal.append(record(streams[0], 0, 1, b"unflushed"))
+            .await
+            .unwrap();
+
+        let object_storage: Arc<dyn ObjectStorage> = Arc::new(MemoryObjectStorage::new(0));
+        let object_manager: Arc<dyn ObjectManager> = manager.clone();
+        let stream_manager = DelayedCloses {
+            manager: manager.clone(),
+            failing: failing_close.map(|index| streams[index]),
+        };
+        let result = S3Storage::recover(
+            &S3StorageConfig::test_defaults(),
+            &wal,
+            &object_storage,
+            &stream_manager,
+            &object_manager,
+        )
+        .await;
+
+        Recovered {
+            result,
+            manager,
+            wal,
+            streams,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_resets_the_wal_while_closing_open_streams_concurrently() {
+        let started = tokio::time::Instant::now();
+
+        let recovered = recover_open_streams(None).await;
+
+        recovered.result.unwrap();
+        assert!(started.elapsed() < CLOSE_DELAY + RESET_DELAY);
+        assert!(
+            recovered
+                .manager
+                .get_opening_streams()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(recovered.wal.recover().collect::<Vec<_>>().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_finishes_the_reset_and_other_closes_when_one_close_fails() {
+        let recovered = recover_open_streams(Some(25)).await;
+        let failing = recovered.streams[25];
+
+        assert!(matches!(
+            recovered.result,
+            Err(StreamError::Fenced { stream_id, .. }) if stream_id == failing
+        ));
+        let opening: Vec<u64> = recovered
+            .manager
+            .get_opening_streams()
+            .await
+            .unwrap()
+            .iter()
+            .map(|stream| stream.stream_id)
+            .collect();
+        assert_eq!(opening, vec![failing]);
+        assert!(recovered.wal.recover().collect::<Vec<_>>().await.is_empty());
     }
 
     async fn assert_wal_drained(wal: &dyn WriteAheadLog) {

@@ -1,13 +1,10 @@
 //! Failover: recover a dead node's WAL and hand its streams back to the cluster.
 //!
-//! 1. `wal = factory.get_wal(request)` then `wal.start()`.
-//! 3. `wal.metadata()`: `nodeId` must match. Reject if `request.epoch < wal.epoch`.
-//! 4. Recover = `S3Storage::recover` (upload uncommitted tail, `wal.reset()`, close
-//!    opening streams).
-//! 5. `wal.shutdown_gracefully()` in `finally`.
-//!
-//! (`failover=true`) then builds `OpenMode.FAILOVER`. This port has no Kafka wrapper,
-//! so the default [`DefaultFailoverFactory::get_wal`] does those two steps. Failover
+//! 1. `factory.get_wal(request)`, then `wal.start()`. An empty WAL ends the failover.
+//! 2. `wal.metadata()`: the node id must match and the request epoch must not be older.
+//! 3. The `WalRecover` hook, normally `S3Storage::recover`: upload the uncommitted tail, then reset the
+//!    WAL while closing the opening streams concurrently.
+//! 4. `wal.shutdown_gracefully()`, whether recovery succeeded or not.
 
 use std::sync::Arc;
 

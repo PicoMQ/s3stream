@@ -20,7 +20,7 @@ use s3stream_object::{ObjectError, ObjectStorage, ReadOptions, ThrottleStrategy}
 
 use crate::{RecordOffset, RecoverResult, RecoverStream, WalError};
 
-use super::header::{MAX_WAL_HEADER_SIZE, TRIM_OFFSET_NONE, WalObjectHeader};
+use super::header::{MAX_WAL_HEADER_SIZE, WalObjectHeader};
 use super::keys::{TRIM_RECORD_SENTINEL, WalObject, parse_wal_objects, skip_overlap_objects};
 
 /// Discover this WAL's objects: LIST under the node prefix, parse keys, sort
@@ -38,9 +38,9 @@ pub async fn discover_wal_objects(
 async fn get_trim_offset(
     objects: &[WalObject],
     storage: &dyn ObjectStorage,
-) -> Result<i64, WalError> {
+) -> Result<Option<u64>, WalError> {
     let Some(object) = objects.last() else {
-        return Ok(TRIM_OFFSET_NONE);
+        return Ok(None);
     };
     let options = ReadOptions {
         throttle: ThrottleStrategy::Bypass,
@@ -56,14 +56,14 @@ async fn get_trim_offset(
 
 pub(crate) fn get_continuous_from_trim_offset(
     objects: &[WalObject],
-    trim_offset: i64,
+    trim_offset: Option<u64>,
 ) -> Vec<WalObject> {
     if objects.is_empty() {
         return Vec::new();
     }
     let mut start_index = objects.len();
     for (i, object) in objects.iter().enumerate() {
-        if object.end_offset as i64 > trim_offset {
+        if trim_offset.is_none_or(|trim_offset| object.end_offset > trim_offset) {
             start_index = i;
             break;
         }
@@ -93,7 +93,7 @@ pub(crate) fn get_continuous_from_trim_offset(
 pub struct RecoverIterator {
     storage: Arc<dyn ObjectStorage>,
     max_readahead_data_size: u64,
-    trim_offset: i64,
+    trim_offset: Option<u64>,
     objects: Vec<WalObject>,
     next_index: usize,
     readahead: VecDeque<JoinHandle<Result<Bytes, ObjectError>>>,
@@ -137,7 +137,7 @@ impl RecoverIterator {
     }
 
     /// The trim offset recovered from the newest object header.
-    pub fn trim_offset(&self) -> i64 {
+    pub fn trim_offset(&self) -> Option<u64> {
         self.trim_offset
     }
 
@@ -152,7 +152,9 @@ impl RecoverIterator {
                 Err(e) => return Some(Err(e)),
                 Ok(result) => {
                     let record = &result.record;
-                    if (result.record_offset.offset as i64) <= self.trim_offset
+                    if self
+                        .trim_offset
+                        .is_some_and(|trim_offset| result.record_offset.offset <= trim_offset)
                         || (record.stream_id() == TRIM_RECORD_SENTINEL
                             && record.epoch() == TRIM_RECORD_SENTINEL)
                     {
@@ -363,10 +365,7 @@ mod tests {
             RecoverIterator::new(objects.clone(), storage.clone(), 100 * 1024 * 1024)
                 .await
                 .unwrap();
-        assert_eq!(
-            iterator.trim_offset(),
-            manifest["trim_at_offset"].as_i64().unwrap()
-        );
+        assert_eq!(iterator.trim_offset(), manifest["trim_at_offset"].as_u64());
         assert!(iterator.next().await.is_none());
 
         // Recover only the first (data) object with no trim: all three records come
@@ -375,7 +374,7 @@ mod tests {
             RecoverIterator::new(objects[..1].to_vec(), storage.clone(), 100 * 1024 * 1024)
                 .await
                 .unwrap();
-        assert_eq!(iterator.trim_offset(), -1);
+        assert_eq!(iterator.trim_offset(), None);
         let mut recovered = Vec::new();
         while let Some(result) = iterator.next().await {
             recovered.push(result.unwrap());
@@ -415,21 +414,21 @@ mod tests {
     #[test]
     fn continuous_from_trim_offset() {
         // Empty list.
-        assert!(get_continuous_from_trim_offset(&[], 0).is_empty());
+        assert!(get_continuous_from_trim_offset(&[], Some(0)).is_empty());
 
         // Everything trimmed.
         let objects = vec![object(1, 0, 100), object(1, 100, 200)];
-        assert!(get_continuous_from_trim_offset(&objects, 200).is_empty());
+        assert!(get_continuous_from_trim_offset(&objects, Some(200)).is_empty());
 
         // Partial trim keeps the object straddling the trim offset.
-        let kept = get_continuous_from_trim_offset(&objects, 100);
+        let kept = get_continuous_from_trim_offset(&objects, Some(100));
         assert_eq!(kept, vec![object(1, 100, 200)]);
-        let kept = get_continuous_from_trim_offset(&objects, 99);
+        let kept = get_continuous_from_trim_offset(&objects, Some(99));
         assert_eq!(kept.len(), 2);
 
         // Discontinuous tail dropped.
         let objects = vec![object(1, 0, 100), object(1, 100, 200), object(1, 300, 400)];
-        let kept = get_continuous_from_trim_offset(&objects, -1);
+        let kept = get_continuous_from_trim_offset(&objects, None);
         assert_eq!(kept.len(), 2);
         assert_eq!(kept.last().unwrap().end_offset, 200);
     }
