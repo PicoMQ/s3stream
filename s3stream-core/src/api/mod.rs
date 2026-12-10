@@ -1,70 +1,55 @@
 //! The public stream API: what hosts embed and call.
 
 pub mod error;
-pub mod kv;
-pub mod link;
-pub mod options;
 pub mod record;
 pub mod results;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::context::{AppendContext, FetchContext};
-use crate::failover::{FailoverRequest, FailoverResponse};
+use crate::shard::Extent;
 
 pub use error::StreamError;
-pub use kv::{KVClient, KeyValue};
-pub use link::LinkRecordDecoder;
-pub use options::{CreateStreamOptions, OpenStreamOptions};
 pub use record::RecordBatch;
 pub use results::{AppendResult, FetchResult, PendingAppend, RecordBatchWithContext};
 
-/// Top-level client handle a host embeds: streams + KV + failover trigger.
-#[async_trait]
-pub trait Client: Send + Sync {
-    async fn start(&self) -> Result<(), StreamError>;
-
-    async fn shutdown(&self);
-
-    fn stream_client(&self) -> std::sync::Arc<dyn StreamClient>;
-
-    fn kv_client(&self) -> std::sync::Arc<dyn KVClient>;
-
-    /// Recover another (dead) node's WAL into objects.
-    async fn failover(&self, request: FailoverRequest) -> Result<FailoverResponse, StreamError>;
-}
-
-/// A record stream. Fetched buffers are released by `Drop` on
-/// `FetchResult`. Callers track their own last append future.
+/// A record stream inside a shard this engine serves.
+///
+/// Nothing durable happens to get one, and nothing has to be done to let go
+/// of one. A stream exists from its first append.
 #[async_trait]
 pub trait Stream: Send + Sync {
     fn stream_id(&self) -> u64;
 
-    fn stream_epoch(&self) -> u64;
-
-    fn start_offset(&self) -> u64;
+    fn shard_id(&self) -> u64;
 
     /// Highest durably-acked offset (readable watermark).
     fn confirm_offset(&self) -> u64;
 
-    /// Set confirm offset. Only supported in SNAPSHOT_READ mode. Outside
-    /// snapshot-read this returns [`StreamError::Unexpected`].
-    fn confirm_offset_set(&self, offset: u64) -> Result<(), StreamError> {
-        let _ = offset;
-        Err(StreamError::Unexpected(
-            "Only snapshot-read mode support set confirmOffset".into(),
-        ))
-    }
-
     /// Next offset an append would receive.
     fn next_offset(&self) -> u64;
 
+    /// The offset of the oldest record still readable.
+    async fn start_offset(&self) -> Result<u64, StreamError>;
+
+    /// The stream's share of each object that holds some of it, oldest
+    /// first. Records not uploaded yet are not in it.
+    async fn extents(&self) -> Result<Vec<Extent>, StreamError>;
+
+    /// The bytes the stream takes up in objects. Records not uploaded yet
+    /// are not counted.
+    async fn size(&self) -> Result<u64, StreamError>;
+
+    /// Cuts the stream short at its start. Records below `new_start_offset`
+    /// stop being readable at once and their storage is reclaimed later. A
+    /// stream cannot be trimmed past what is durable, and a trim never
+    /// moves back. Returns the stream's start offset afterwards.
+    async fn trim(&self, new_start_offset: u64) -> Result<u64, StreamError>;
+
     /// Append a record batch. Resolves when durable (WAL-confirmed).
-    ///
-    /// Fails with
-    /// `StreamError::Fenced` when the stream epoch has been superseded.
     async fn append(
         &self,
         context: AppendContext,
@@ -84,9 +69,8 @@ pub trait Stream: Send + Sync {
 
     /// Fetch `[start_offset, end_offset)` capped near `max_bytes_hint`.
     ///
-    /// Boundary semantics: a
-    /// batch straddling either boundary is returned whole. Result size may exceed the
-    /// hint by up to one batch.
+    /// A batch straddling either boundary is returned whole. Result size may
+    /// exceed the hint by up to one batch.
     async fn fetch(
         &self,
         context: FetchContext,
@@ -94,44 +78,30 @@ pub trait Stream: Send + Sync {
         end_offset: u64,
         max_bytes_hint: usize,
     ) -> Result<FetchResult, StreamError>;
-
-    /// Advance the stream start offset. Data below it becomes collectible.
-    async fn trim(&self, new_start_offset: u64) -> Result<(), StreamError>;
-
-    /// Flush + close. Further appends fail.
-    async fn close(&self) -> Result<(), StreamError>;
-
-    /// Close and delete the stream.
-    async fn destroy(&self) -> Result<(), StreamError>;
 }
 
-/// Stream lifecycle entry point.
+/// What a host tells the engine to serve.
+///
+/// The host decides which node owns a shard. It adopts a shard here when
+/// this node becomes the owner, replays the WAL once its shards are adopted,
+/// and releases a shard before it hands ownership to another node.
 #[async_trait]
 pub trait StreamClient: Send + Sync {
-    async fn create_and_open_stream(
-        &self,
-        options: CreateStreamOptions,
-    ) -> Result<std::sync::Arc<dyn Stream>, StreamError>;
+    /// Starts serving a shard at the epoch the host gave this node.
+    async fn adopt(&self, shard_id: u64, epoch: u64) -> Result<(), StreamError>;
 
-    async fn open_stream(
-        &self,
-        stream_id: u64,
-        options: OpenStreamOptions,
-    ) -> Result<std::sync::Arc<dyn Stream>, StreamError>;
+    /// Uploads what the shard still has to write and stops serving it.
+    async fn release(&self, shard_id: u64) -> Result<(), StreamError>;
 
-    /// Retrieve an already-open stream.
-    fn get_stream(&self, stream_id: u64) -> Option<std::sync::Arc<dyn Stream>>;
+    /// Replays this node's own WAL into the shards adopted so far.
+    async fn recover(&self) -> Result<(), StreamError>;
 
-    /// Run one compaction pass right now. A no-op when the stream is not
-    /// open in this process.
-    async fn compact_stream(
-        &self,
-        stream_id: u64,
-        level: crate::compact::CompactionLevel,
-    ) -> Result<(), StreamError> {
-        let _ = (stream_id, level);
-        Ok(())
-    }
+    /// A stream of a served shard.
+    async fn stream(&self, shard_id: u64, stream_id: u64) -> Result<Arc<dyn Stream>, StreamError>;
+
+    /// Every stream a served shard holds in its objects, with the offsets
+    /// and bytes it takes up there.
+    async fn streams(&self, shard_id: u64) -> Result<HashMap<u64, Extent>, StreamError>;
 
     async fn shutdown(&self);
 }

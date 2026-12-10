@@ -1,296 +1,284 @@
-//! S3StreamClient: opens/creates streams, tracks open streams, runs stream-object
-//! compaction schedules.
-//!
-//! ScheduledExecutor tasks, MINOR_V1 every 10 min / MAJOR_V1 every 60 min) is collapsed
-//! into one background ticker that sweeps all open streams. The per-level cadence and
-//! the cooldown-after-open guard are preserved.
+//! S3StreamClient: serves shards and hands out their streams.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::sync::OnceCell;
 
-use crate::api::{CreateStreamOptions, OpenStreamOptions, Stream, StreamClient, StreamError};
-use crate::compact::{CompactionLevel, StreamObjectCompactor, StreamView};
-use crate::manager::{ObjectManager, StreamManager};
+use crate::api::{Stream, StreamClient, StreamError};
+use crate::cache::log_cache::MATCH_ALL_STREAMS;
+use crate::shard::{Extent, Shards};
 use crate::storage::Storage;
 use crate::stream::S3Stream;
-use s3stream_object::ObjectStorage;
 
-const COMPACTION_COOLDOWN_AFTER_OPEN: Duration = Duration::from_secs(60);
-const MINOR_V1_COMPACTION_INTERVAL: Duration = Duration::from_secs(10 * 60);
-const MAJOR_V1_COMPACTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
-
-/// Stream-object compaction knobs (subset of `Config` the client needs).
-#[derive(Debug, Clone)]
-pub struct StreamClientConfig {
-    /// Max size of a merged stream object.
-    /// (default 1 GiB, clamped by
-    /// the compactor to the 5 GiB object limit).
-    pub max_stream_object_size: u64,
-    pub compaction_enabled: bool,
-}
-
-impl Default for StreamClientConfig {
-    fn default() -> Self {
-        Self {
-            max_stream_object_size: 1 << 30,
-            compaction_enabled: true,
-        }
-    }
-}
-
-struct OpenedStream {
-    stream: Arc<S3Stream>,
-    opened_at: tokio::time::Instant,
-}
+type Handle = Arc<OnceCell<Arc<S3Stream>>>;
 
 pub struct S3StreamClient {
     storage: Arc<dyn Storage>,
-    stream_manager: Arc<dyn StreamManager>,
-    compactor: Arc<StreamObjectCompactor>,
-    opened: Arc<Mutex<HashMap<u64, OpenedStream>>>,
-    shutdown: Arc<AtomicBool>,
-    scheduler: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    shards: Arc<Shards>,
+    streams: Mutex<HashMap<u64, Handle>>,
 }
 
 impl S3StreamClient {
-    pub fn new(
-        storage: Arc<dyn Storage>,
-        stream_manager: Arc<dyn StreamManager>,
-        object_manager: Arc<dyn ObjectManager>,
-        object_storage: Arc<dyn ObjectStorage>,
-        config: StreamClientConfig,
-    ) -> Arc<Self> {
-        let compactor = Arc::new(StreamObjectCompactor::new(
-            object_manager,
-            object_storage,
-            config.max_stream_object_size,
-        ));
-        let client = Arc::new(Self {
+    pub fn new(storage: Arc<dyn Storage>, shards: Arc<Shards>) -> Self {
+        Self {
             storage,
-            stream_manager,
-            compactor,
-            opened: Arc::new(Mutex::new(HashMap::new())),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            scheduler: Mutex::new(None),
-        });
-        if config.compaction_enabled {
-            let handle = tokio::spawn(compaction_scheduler(
-                Arc::clone(&client.opened),
-                Arc::clone(&client.compactor),
-                Arc::clone(&client.shutdown),
-            ));
-            *client.scheduler.lock().expect("scheduler poisoned") = Some(handle);
-        }
-        client
-    }
-
-    fn check_state(&self) -> Result<(), StreamError> {
-        if self.shutdown.load(Ordering::Acquire) {
-            return Err(StreamError::Unexpected(
-                "S3StreamClient is already closed".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub async fn force_close(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        let streams: Vec<Arc<S3Stream>> = {
-            let opened = self.opened.lock().expect("opened poisoned");
-            opened.values().map(|s| Arc::clone(&s.stream)).collect()
-        };
-        for stream in streams {
-            if let Err(e) = stream.close_with(true).await {
-                tracing::error!(
-                    stream_id = stream.stream_id(),
-                    error = %e,
-                    "force close stream failed"
-                );
-            }
-            self.opened
-                .lock()
-                .expect("opened poisoned")
-                .remove(&stream.stream_id());
+            shards,
+            streams: Mutex::new(HashMap::new()),
         }
     }
 
-    async fn open_stream0(
-        &self,
-        stream_id: u64,
-        options: OpenStreamOptions,
-    ) -> Result<Arc<dyn Stream>, StreamError> {
-        self.check_state()?;
-        let snapshot_read = options.snapshot_read;
-        let (epoch, start_offset, next_offset) = if snapshot_read {
-            (
-                options.epoch,
-                crate::stream::SNAPSHOT_FAKE_OFFSET,
-                crate::stream::SNAPSHOT_FAKE_OFFSET,
-            )
-        } else {
-            let metadata = self
-                .stream_manager
-                .open_stream(stream_id, options.epoch, options.tags)
-                .await?;
-            (metadata.epoch, metadata.start_offset, metadata.end_offset)
-        };
-        let stream = Arc::new(S3Stream::new(
+    /// Stops every stream. Called when storage fails for good, so nothing
+    /// is acknowledged after that.
+    pub fn force_close(&self) {
+        for stream in self.made(|_| true) {
+            stream.stop();
+        }
+    }
+
+    fn made(&self, keep: impl Fn(&S3Stream) -> bool) -> Vec<Arc<S3Stream>> {
+        self.streams
+            .lock()
+            .expect("streams poisoned")
+            .values()
+            .filter_map(|handle| handle.get().cloned())
+            .filter(|stream| keep(stream))
+            .collect()
+    }
+
+    fn handle(&self, stream_id: u64) -> Handle {
+        self.streams
+            .lock()
+            .expect("streams poisoned")
+            .entry(stream_id)
+            .or_default()
+            .clone()
+    }
+
+    fn forget(&self, stream_id: u64, handle: &Handle) {
+        let mut streams = self.streams.lock().expect("streams poisoned");
+        if streams
+            .get(&stream_id)
+            .is_some_and(|held| Arc::ptr_eq(held, handle))
+        {
+            streams.remove(&stream_id);
+        }
+    }
+
+    /// Makes the handle that continues a stream where its records end.
+    ///
+    /// Records of the stream that are not uploaded yet are uploaded first,
+    /// so the shard's index holds the whole stream and its end is the next
+    /// offset.
+    async fn make(&self, shard_id: u64, stream_id: u64) -> Result<Arc<S3Stream>, StreamError> {
+        let shard = self.shards.get(shard_id)?;
+        self.storage.force_upload(stream_id).await?;
+        let next_offset = shard.index().end(stream_id).await?.unwrap_or(0);
+        Ok(Arc::new(S3Stream::new(
+            shard,
             stream_id,
-            epoch,
-            start_offset,
             next_offset,
             Arc::clone(&self.storage),
-            Arc::clone(&self.stream_manager),
-            snapshot_read,
-        ));
-        stream.attach_metadata_listener();
-        if !snapshot_read {
-            self.opened.lock().expect("opened poisoned").insert(
-                stream_id,
-                OpenedStream {
-                    stream: Arc::clone(&stream),
-                    opened_at: tokio::time::Instant::now(),
-                },
-            );
-        }
-        Ok(stream)
-    }
-
-    /// Run one compaction pass for a stream right now (hosts trigger e.g. on trim).
-    pub async fn compact_stream_object(
-        &self,
-        stream_id: u64,
-        level: CompactionLevel,
-    ) -> Result<(), StreamError> {
-        let stream = {
-            let opened = self.opened.lock().expect("opened poisoned");
-            opened.get(&stream_id).map(|s| Arc::clone(&s.stream))
-        };
-        let Some(stream) = stream else { return Ok(()) };
-        self.compactor
-            .compact(
-                StreamView {
-                    stream_id,
-                    stream_epoch: stream.stream_epoch(),
-                    start_offset: stream.start_offset(),
-                    confirm_offset: stream.confirm_offset(),
-                },
-                level,
-            )
-            .await
-    }
-}
-
-/// The sweep ticker: every MINOR interval compact all open streams at MinorV1, every
-/// MAJOR interval at MajorV1. Streams opened less than the cooldown ago are skipped
-/// objects are still being uploaded/committed).
-async fn compaction_scheduler(
-    opened: Arc<Mutex<HashMap<u64, OpenedStream>>>,
-    compactor: Arc<StreamObjectCompactor>,
-    shutdown: Arc<AtomicBool>,
-) {
-    let mut interval = tokio::time::interval(MINOR_V1_COMPACTION_INTERVAL);
-    interval.tick().await; // skip the immediate tick
-    let mut ticks: u64 = 0;
-    let major_every =
-        (MAJOR_V1_COMPACTION_INTERVAL.as_secs() / MINOR_V1_COMPACTION_INTERVAL.as_secs()).max(1);
-    loop {
-        interval.tick().await;
-        if shutdown.load(Ordering::Acquire) {
-            return;
-        }
-        ticks += 1;
-        let level = if ticks.is_multiple_of(major_every) {
-            CompactionLevel::MajorV1
-        } else {
-            CompactionLevel::MinorV1
-        };
-        let now = tokio::time::Instant::now();
-        let views: Vec<StreamView> = {
-            let opened = opened.lock().expect("opened poisoned");
-            opened
-                .values()
-                .filter(|s| now.duration_since(s.opened_at) >= COMPACTION_COOLDOWN_AFTER_OPEN)
-                .filter(|s| !s.stream.is_closed())
-                .map(|s| StreamView {
-                    stream_id: s.stream.stream_id(),
-                    stream_epoch: s.stream.stream_epoch(),
-                    start_offset: s.stream.start_offset(),
-                    confirm_offset: s.stream.confirm_offset(),
-                })
-                .collect()
-        };
-        for view in views {
-            let stream_id = view.stream_id;
-            if let Err(e) = compactor.compact(view, level).await {
-                tracing::error!(stream_id, ?level, error = %e, "stream object compaction failed");
-            }
-        }
+        )))
     }
 }
 
 #[async_trait]
 impl StreamClient for S3StreamClient {
-    async fn create_and_open_stream(
-        &self,
-        options: CreateStreamOptions,
-    ) -> Result<Arc<dyn Stream>, StreamError> {
-        self.check_state()?;
-        let stream_id = self
-            .stream_manager
-            .create_stream(options.tags.clone())
-            .await?;
-        self.open_stream0(
-            stream_id,
-            OpenStreamOptions {
-                epoch: options.epoch,
-                tags: options.tags,
-                ..Default::default()
-            },
-        )
-        .await
+    async fn adopt(&self, shard_id: u64, epoch: u64) -> Result<(), StreamError> {
+        self.shards.adopt(shard_id, epoch).await?;
+        Ok(())
     }
 
-    async fn open_stream(
-        &self,
-        stream_id: u64,
-        options: OpenStreamOptions,
-    ) -> Result<Arc<dyn Stream>, StreamError> {
-        self.open_stream0(stream_id, options).await
+    async fn release(&self, shard_id: u64) -> Result<(), StreamError> {
+        let streams = self.made(|stream| stream.shard_id() == shard_id);
+        for stream in &streams {
+            stream.stop();
+        }
+        for stream in &streams {
+            stream.settled().await;
+        }
+        self.storage.force_upload(MATCH_ALL_STREAMS).await?;
+
+        self.shards.release(shard_id);
+        let mut held = self.streams.lock().expect("streams poisoned");
+        for stream in &streams {
+            held.remove(&stream.stream_id());
+        }
+        Ok(())
     }
 
-    fn get_stream(&self, stream_id: u64) -> Option<Arc<dyn Stream>> {
-        let opened = self.opened.lock().expect("opened poisoned");
-        opened
-            .get(&stream_id)
-            .map(|s| Arc::clone(&s.stream) as Arc<dyn Stream>)
+    async fn recover(&self) -> Result<(), StreamError> {
+        self.storage.recover().await
     }
 
-    async fn compact_stream(
-        &self,
-        stream_id: u64,
-        level: CompactionLevel,
-    ) -> Result<(), StreamError> {
-        self.compact_stream_object(stream_id, level).await
+    async fn stream(&self, shard_id: u64, stream_id: u64) -> Result<Arc<dyn Stream>, StreamError> {
+        loop {
+            let handle = self.handle(stream_id);
+            let stream = handle
+                .get_or_try_init(|| self.make(shard_id, stream_id))
+                .await?;
+            if stream.shard_id() != shard_id {
+                return Err(StreamError::Unexpected(format!(
+                    "stream {stream_id} is in shard {}, not {shard_id}",
+                    stream.shard_id()
+                )));
+            }
+            if !stream.stopped() {
+                return Ok(stream.clone());
+            }
+
+            stream.settled().await;
+            self.shards.get(shard_id)?;
+            self.forget(stream_id, &handle);
+        }
+    }
+
+    async fn streams(&self, shard_id: u64) -> Result<HashMap<u64, Extent>, StreamError> {
+        self.shards.get(shard_id)?.index().streams().await
     }
 
     async fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(handle) = self.scheduler.lock().expect("scheduler poisoned").take() {
-            handle.abort();
+        let streams = self.made(|_| true);
+        for stream in &streams {
+            stream.stop();
         }
-        let streams: Vec<Arc<S3Stream>> = {
-            let mut opened = self.opened.lock().expect("opened poisoned");
-            opened.drain().map(|(_, s)| s.stream).collect()
-        };
-        for stream in streams {
-            if let Err(e) = stream.close().await {
-                tracing::error!(stream_id = stream.stream_id(), error = %e, "close on shutdown failed");
-            }
+        for stream in &streams {
+            stream.settled().await;
         }
+        if let Err(error) = self.storage.force_upload(MATCH_ALL_STREAMS).await {
+            tracing::warn!(%error, "upload on shutdown failed");
+        }
+        self.streams.lock().expect("streams poisoned").clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use s3stream_object::{MemoryObjectStorage, ObjectStorage};
+    use s3stream_wal::WriteAheadLog;
+    use s3stream_wal::memory::MemoryWriteAheadLog;
+
+    use super::*;
+    use crate::api::RecordBatch;
+    use crate::cache::block_cache::DirectBlockCache;
+    use crate::context::{AppendContext, FetchContext};
+    use crate::shard::{Manifest, MemoryManifest, Readers};
+    use crate::storage::s3_storage::{LogStorageFailureHandler, S3Storage, S3StorageConfig};
+
+    const SHARD: u64 = 4;
+    const STREAM: u64 = 9;
+
+    struct Node {
+        client: S3StreamClient,
+        manifest: Arc<MemoryManifest>,
+    }
+
+    async fn node() -> Node {
+        let manifest = Arc::new(MemoryManifest::new());
+        let objects: Arc<dyn ObjectStorage> = Arc::new(MemoryObjectStorage::new(0));
+        let wal: Arc<dyn WriteAheadLog> = Arc::new(MemoryWriteAheadLog::new(1, 1));
+        let readers = Arc::new(Readers::new(Arc::clone(&objects), usize::MAX));
+        let shards = Arc::new(Shards::new(manifest.clone(), readers));
+        let storage = Arc::new(S3Storage::new(
+            S3StorageConfig::test_defaults(),
+            wal,
+            Arc::new(DirectBlockCache),
+            objects,
+            Arc::clone(&shards),
+            Arc::new(LogStorageFailureHandler),
+        ));
+        storage.startup().await.unwrap();
+        Node {
+            client: S3StreamClient::new(storage, shards),
+            manifest,
+        }
+    }
+
+    impl Node {
+        async fn adopt(&self) {
+            let epoch = self.manifest.assign(SHARD);
+            self.client.adopt(SHARD, epoch).await.unwrap();
+        }
+    }
+
+    async fn append(stream: &Arc<dyn Stream>, count: u64) {
+        for _ in 0..count {
+            let batch = RecordBatch::new(1, 0, Bytes::from_static(b"payload"));
+            stream
+                .append(AppendContext::default(), batch)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_has_one_handle() {
+        let node = node().await;
+        node.adopt().await;
+
+        let first = node.client.stream(SHARD, STREAM).await.unwrap();
+        let second = node.client.stream(SHARD, STREAM).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.shard_id(), SHARD);
+        assert_eq!(first.next_offset(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_is_not_served_has_no_streams() {
+        let node = node().await;
+        assert!(matches!(
+            node.client.stream(SHARD, STREAM).await,
+            Err(StreamError::NotServed { shard_id: SHARD })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_handle_is_replaced_without_repeating_offsets() {
+        let node = node().await;
+        node.adopt().await;
+        let stopped = node.client.stream(SHARD, STREAM).await.unwrap();
+        append(&stopped, 3).await;
+
+        node.client.force_close();
+        let fresh = node.client.stream(SHARD, STREAM).await.unwrap();
+        assert!(!Arc::ptr_eq(&stopped, &fresh));
+        assert_eq!(fresh.next_offset(), 3);
+
+        append(&fresh, 2).await;
+        let fetched = fresh
+            .fetch(FetchContext::default(), 0, 5, usize::MAX)
+            .await
+            .unwrap();
+        let offsets: Vec<u64> = fetched.records.iter().map(|r| r.base_offset).collect();
+        assert_eq!(offsets, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn a_release_uploads_the_shard_and_stops_its_streams() {
+        let node = node().await;
+        node.adopt().await;
+        let stream = node.client.stream(SHARD, STREAM).await.unwrap();
+        append(&stream, 3).await;
+        assert!(node.manifest.load(SHARD).await.unwrap().objects.is_empty());
+
+        node.client.release(SHARD).await.unwrap();
+        assert_eq!(node.manifest.load(SHARD).await.unwrap().objects.len(), 1);
+        let batch = RecordBatch::new(1, 0, Bytes::from_static(b"payload"));
+        assert!(matches!(
+            stream.append(AppendContext::default(), batch).await,
+            Err(StreamError::Closed { .. })
+        ));
+        assert!(matches!(
+            node.client.stream(SHARD, STREAM).await,
+            Err(StreamError::NotServed { .. })
+        ));
+
+        node.adopt().await;
+        let again = node.client.stream(SHARD, STREAM).await.unwrap();
+        assert_eq!(again.next_offset(), 3);
+        assert_eq!(again.start_offset().await.unwrap(), 0);
     }
 }

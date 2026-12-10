@@ -1,19 +1,8 @@
 //! Object metadata types shared between the engine and the metadata plane.
 //!
 
-/// Sentinel ids/offsets.
-pub const NOOP_OBJECT_ID: u64 = u64::MAX;
+/// "No bound": an end offset that means unbounded.
 pub const NOOP_OFFSET: u64 = u64::MAX;
-
-/// Physical object type.
-///
-/// (STREAM_SET = multi-stream delta upload,
-/// STREAM = single-stream object).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum S3ObjectType {
-    StreamSet,
-    Stream,
-}
 
 /// Packed object attributes.
 ///
@@ -53,31 +42,12 @@ impl ObjectAttributes {
     }
 }
 
-/// A stream's offset range within an object, as tracked by the metadata plane.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamOffsetRange {
-    pub stream_id: u64,
-    pub start_offset: u64,
-    pub end_offset: u64,
-}
-
-/// Metadata describing one committed object, as returned by the metadata plane.
-///
-/// `getObjects` may return the same physical
-/// object multiple times as different logical slices. Readers treat each instance
-/// independently.
+/// What a reader needs to know of an object: where it is and how large.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3ObjectMetadata {
     pub object_id: u64,
-    pub object_type: S3ObjectType,
-    /// Offset ranges of the streams inside this object (slice view).
-    pub offset_ranges: Vec<StreamOffsetRange>,
     pub object_size: u64,
     pub attributes: ObjectAttributes,
-    /// Commit timestamp (ms). Used by compaction policies.
-    pub committed_timestamp_ms: i64,
-    /// Data timestamp (ms). Earliest data in the object, for retention.
-    pub data_timestamp_ms: i64,
 }
 
 impl S3ObjectMetadata {
@@ -107,26 +77,6 @@ pub fn gen_object_key_in(version: u8, namespace: &str, object_id: u64) -> String
     );
     let hex: String = format!("{object_id:08x}").chars().rev().collect();
     format!("{hex}/{namespace}/{object_id}")
-}
-
-/// Storage key of a node's persisted sparse range index (default namespace).
-pub fn gen_index_key(version: u8, node_id: u64) -> String {
-    gen_index_key_in(version, DEFAULT_NAMESPACE, node_id)
-}
-
-/// Key layout is pinned by the `range_index/manifest.json` fixtures.
-pub fn gen_index_key_in(version: u8, namespace: &str, node_id: u64) -> String {
-    assert_eq!(
-        version, 0,
-        "only index key scheme v0 exists (Java throws on others)"
-    );
-    let hash = java_string_hash(&format!("sparse-index{node_id}"));
-    format!("{:08x}/{namespace}/node-{node_id}", hash as u32)
-}
-
-fn java_string_hash(s: &str) -> i32 {
-    s.encode_utf16()
-        .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32))
 }
 
 #[cfg(test)]

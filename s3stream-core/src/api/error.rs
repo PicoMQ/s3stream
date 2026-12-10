@@ -4,14 +4,12 @@ use thiserror::Error;
 ///
 #[derive(Debug, Error)]
 pub enum StreamError {
-    #[error("stream {stream_id} fenced: epoch {epoch} expired")]
-    Fenced { stream_id: u64, epoch: u64 },
-
+    #[error("shard {shard_id} fenced: epoch {epoch} expired")]
+    ShardFenced { shard_id: u64, epoch: u64 },
+    #[error("shard {shard_id} is not served here")]
+    NotServed { shard_id: u64 },
     #[error("stream {stream_id} closed")]
     Closed { stream_id: u64 },
-
-    #[error("stream {stream_id} does not exist")]
-    NotExist { stream_id: u64 },
 
     #[error(
         "stream {stream_id} offset out of range: requested [{start},{end}), valid [{valid_start},{valid_end})"
@@ -26,10 +24,6 @@ pub enum StreamError {
 
     #[error("fast read fail fast")]
     FastReadFailFast,
-
-    /// Backpressure: engine over capacity (WAL or LogCache full beyond backoff).
-    #[error("over capacity: {reason}")]
-    OverCapacity { reason: String },
 
     #[error("object {object_id} does not exist")]
     ObjectNotExist { object_id: u64 },

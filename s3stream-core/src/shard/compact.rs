@@ -1,0 +1,741 @@
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use s3stream_object::{
+    DataBlockIndex, ObjectAttributes, ObjectPath, ObjectReader, ObjectStorage, ObjectWriter,
+    WriteOptions, decode_data_block, gen_object_key,
+};
+
+use crate::api::StreamError;
+use crate::shard::manifest::{Manifest, Object};
+use crate::shard::shards::{Shard, Shards, Written};
+
+const LEASE_MS: u64 = 60 * 60 * 1000;
+
+/// What of a stream compaction keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retention {
+    /// Records older than `age_ms` and records beyond the newest `bytes`
+    /// may be dropped. The stream's last block is kept whatever the limits
+    /// say, so the stream always knows where it ends.
+    Kept {
+        age_ms: Option<u64>,
+        bytes: Option<u64>,
+    },
+    /// The stream is deleted. Everything of it is dropped.
+    Gone,
+}
+
+impl Retention {
+    pub const FOREVER: Self = Self::Kept {
+        age_ms: None,
+        bytes: None,
+    };
+}
+
+/// The host's say on what compaction keeps.
+#[async_trait]
+pub trait Policy: Send + Sync {
+    async fn retention(&self, stream_id: u64) -> Result<Retention, StreamError>;
+}
+
+/// Keeps every stream forever.
+pub struct KeepAll;
+
+#[async_trait]
+impl Policy for KeepAll {
+    async fn retention(&self, _stream_id: u64) -> Result<Retention, StreamError> {
+        Ok(Retention::FOREVER)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactConfig {
+    /// The fewest neighbouring objects worth merging.
+    pub fan_in: usize,
+    /// Neighbours are merged while the largest is at most this many times
+    /// the smallest.
+    pub ratio: u64,
+    /// A merge never makes an object larger than this.
+    pub max_object_size: u64,
+    /// A merge never spans more time than this, so retention by age stays
+    /// this precise.
+    pub window_ms: i64,
+    /// An object is rewritten once at least this share of its bytes, in
+    /// percent, can be dropped.
+    pub expired_percent: u64,
+    pub object_block_size: usize,
+    pub object_part_size: usize,
+}
+
+impl Default for CompactConfig {
+    fn default() -> Self {
+        Self {
+            fan_in: 4,
+            ratio: 4,
+            max_object_size: 1024 * 1024 * 1024,
+            window_ms: 24 * 60 * 60 * 1000,
+            expired_percent: 50,
+            object_block_size: 1024 * 1024,
+            object_part_size: 16 * 1024 * 1024,
+        }
+    }
+}
+
+/// The oldest run of neighbouring objects worth merging, as indexes into
+/// `objects`, which are in span order.
+pub fn plan(objects: &[Object], config: &CompactConfig) -> Option<Range<usize>> {
+    let longest = config.fan_in.saturating_mul(4);
+    for start in 0..objects.len() {
+        let mut smallest = objects[start].size;
+        let mut largest = objects[start].size;
+        let mut total = objects[start].size;
+        let mut oldest_ms = objects[start].oldest_ms;
+        let mut newest_ms = objects[start].newest_ms;
+        let mut end = start + 1;
+        while end < objects.len() && end - start < longest {
+            let next = &objects[end];
+            let smallest_with = smallest.min(next.size);
+            let largest_with = largest.max(next.size);
+            let total_with = total.saturating_add(next.size);
+            let oldest_with = oldest_ms.min(next.oldest_ms);
+            let newest_with = newest_ms.max(next.newest_ms);
+            let alike = largest_with <= smallest_with.saturating_mul(config.ratio);
+            let fits = total_with <= config.max_object_size
+                && newest_with.saturating_sub(oldest_with) <= config.window_ms;
+            if !alike || !fits {
+                break;
+            }
+            (smallest, largest, total) = (smallest_with, largest_with, total_with);
+            (oldest_ms, newest_ms) = (oldest_with, newest_with);
+            end += 1;
+        }
+        if end - start >= config.fan_in.max(2) {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
+/// Rewrites a shard's objects: merges neighbours and drops what the policy
+/// no longer keeps.
+pub struct Compactor {
+    storage: Arc<dyn ObjectStorage>,
+    policy: Arc<dyn Policy>,
+    config: CompactConfig,
+}
+
+/// The blocks of one stream in one object that a rewrite keeps.
+struct Kept {
+    stream_id: u64,
+    reader: Arc<ObjectReader>,
+    blocks: Vec<DataBlockIndex>,
+}
+
+/// What a rewrite of some objects would keep, and how many bytes it drops.
+struct Rewrite {
+    kept: Vec<Kept>,
+    dropped: u64,
+    total: u64,
+    /// Streams whose trim nothing reaches below once this is written.
+    untrimmed: Vec<u64>,
+}
+
+impl Compactor {
+    pub fn new(
+        storage: Arc<dyn ObjectStorage>,
+        policy: Arc<dyn Policy>,
+        config: CompactConfig,
+    ) -> Self {
+        Self {
+            storage,
+            policy,
+            config,
+        }
+    }
+
+    /// One round over every served shard: merges until no run is left worth
+    /// merging, then rewrites what has mostly expired. Returns how many
+    /// rewrites it made. A shard that fails is logged and skipped, so one
+    /// shard cannot hold up the others.
+    pub async fn pass(&self, shards: &Shards, now_ms: i64) -> usize {
+        let mut rewrites = 0;
+        for shard in shards.held() {
+            match self.tidy(&shard, now_ms).await {
+                Ok(count) => rewrites += count,
+                Err(error) => {
+                    tracing::warn!(shard_id = shard.shard_id(), %error, "compaction failed");
+                }
+            }
+        }
+        rewrites
+    }
+
+    async fn tidy(&self, shard: &Shard, now_ms: i64) -> Result<usize, StreamError> {
+        let mut rewrites = 0;
+        while self.compact(shard, now_ms).await? {
+            rewrites += 1;
+        }
+        Ok(rewrites + self.expire(shard, now_ms).await?)
+    }
+
+    /// Merges the oldest run of neighbouring objects worth merging. Returns
+    /// whether it merged anything.
+    pub async fn compact(&self, shard: &Shard, now_ms: i64) -> Result<bool, StreamError> {
+        let objects = shard.index().objects();
+        let Some(run) = plan(&objects, &self.config) else {
+            return Ok(false);
+        };
+        let inputs = &objects[run];
+        let rewrite = self.weigh(shard, inputs, now_ms).await?;
+        self.rewrite(shard, inputs, rewrite).await?;
+        Ok(true)
+    }
+
+    /// Rewrites each object that holds mostly records the policy no longer
+    /// keeps. Returns how many objects it rewrote or removed.
+    pub async fn expire(&self, shard: &Shard, now_ms: i64) -> Result<usize, StreamError> {
+        let mut rewritten = 0;
+        for object in shard.index().objects().iter() {
+            let inputs = std::slice::from_ref(object);
+            let rewrite = self.weigh(shard, inputs, now_ms).await?;
+            let due = rewrite.total > 0
+                && rewrite.dropped.saturating_mul(100)
+                    >= rewrite.total.saturating_mul(self.config.expired_percent)
+                && rewrite.dropped > 0;
+            if due {
+                self.rewrite(shard, inputs, rewrite).await?;
+                rewritten += 1;
+            }
+        }
+        Ok(rewritten)
+    }
+
+    /// Decides, stream by stream, which blocks of the inputs are kept.
+    async fn weigh(
+        &self,
+        shard: &Shard,
+        inputs: &[Object],
+        now_ms: i64,
+    ) -> Result<Rewrite, StreamError> {
+        let mut readers = Vec::with_capacity(inputs.len());
+        let mut streams = BTreeSet::new();
+        for object in inputs {
+            let reader = shard.index().reader(object).await?;
+            let info = reader.basic_object_info().await?;
+            streams.extend(info.index_block.entries().iter().map(|e| e.stream_id));
+            readers.push(reader);
+        }
+
+        let mut rewrite = Rewrite {
+            kept: Vec::new(),
+            dropped: 0,
+            total: 0,
+            untrimmed: Vec::new(),
+        };
+        for stream_id in streams {
+            let retention = self.policy.retention(stream_id).await?;
+            let trimmed = shard.trimmed(stream_id);
+            let budget = match retention {
+                Retention::Kept {
+                    bytes: Some(bytes), ..
+                } => shard.index().cutoff(stream_id, bytes).await?,
+                _ => None,
+            };
+            let floor = trimmed.max(budget);
+            let end = shard.index().end(stream_id).await?;
+
+            let mut oldest_here = None;
+            let mut oldest_kept = None;
+            for (object, reader) in inputs.iter().zip(&readers) {
+                let info = reader.basic_object_info().await?;
+                let blocks: Vec<DataBlockIndex> = info
+                    .index_block
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.stream_id == stream_id)
+                    .copied()
+                    .collect();
+                let (Some(first), Some(last)) = (blocks.first(), blocks.last().copied()) else {
+                    continue;
+                };
+                oldest_here.get_or_insert(first.start_offset);
+                let bytes: u64 = blocks.iter().map(|block| u64::from(block.size)).sum();
+                rewrite.total += bytes;
+
+                let blocks = match retention {
+                    Retention::Gone => Vec::new(),
+                    Retention::Kept { age_ms, .. } => {
+                        let aged = age_ms.is_some_and(|age_ms| {
+                            let age_ms = i64::try_from(age_ms).unwrap_or(i64::MAX);
+                            now_ms.saturating_sub(object.newest_ms) > age_ms
+                        });
+                        let mut blocks: Vec<DataBlockIndex> = blocks
+                            .into_iter()
+                            .filter(|_| !aged)
+                            .filter(|block| floor.is_none_or(|floor| block.end_offset() > floor))
+                            .collect();
+                        if blocks.is_empty() && end == Some(last.end_offset()) {
+                            blocks.push(last);
+                        }
+                        blocks
+                    }
+                };
+
+                let kept: u64 = blocks.iter().map(|block| u64::from(block.size)).sum();
+                rewrite.dropped += bytes - kept;
+                if let Some(first) = blocks.first() {
+                    oldest_kept.get_or_insert(first.start_offset);
+                    rewrite.kept.push(Kept {
+                        stream_id,
+                        reader: Arc::clone(reader),
+                        blocks,
+                    });
+                }
+            }
+
+            let Some(trimmed) = trimmed else {
+                continue;
+            };
+            let holds_start =
+                oldest_here.is_some() && shard.index().start(stream_id).await? == oldest_here;
+            if !holds_start {
+                continue;
+            }
+            let newest = inputs.iter().map(|object| object.last).max().unwrap_or(0);
+            let start = match oldest_kept {
+                Some(start) => Some(start),
+                None => shard.index().start_after(stream_id, newest).await?,
+            };
+            if start.is_none_or(|start| start >= trimmed) {
+                rewrite.untrimmed.push(stream_id);
+            }
+        }
+        Ok(rewrite)
+    }
+
+    /// Writes what is kept into one object and swaps it for the inputs. When
+    /// nothing is kept the inputs are just removed.
+    async fn rewrite(
+        &self,
+        shard: &Shard,
+        inputs: &[Object],
+        rewrite: Rewrite,
+    ) -> Result<(), StreamError> {
+        let replaced: Vec<u64> = inputs.iter().map(|object| object.object_id).collect();
+        if rewrite.kept.is_empty() {
+            shard.replace(&replaced, None, rewrite.untrimmed).await?;
+            return Ok(());
+        }
+
+        let object_id = shard.manifest().lease(1, LEASE_MS).await?;
+        let mut writer = ObjectWriter::open(
+            object_id,
+            &*self.storage,
+            self.config.object_block_size,
+            self.config.object_part_size,
+            WriteOptions::default(),
+        )
+        .await?;
+        for kept in &rewrite.kept {
+            for block in &kept.blocks {
+                let data = kept.reader.read_block(block).await?;
+                let records = decode_data_block(&data)?;
+                writer.write(kept.stream_id, &records).await?;
+            }
+        }
+        writer.close().await?;
+
+        let written = Written {
+            object_id,
+            size: writer.size(),
+            attributes: ObjectAttributes::new(writer.bucket_id(), false, false),
+            oldest_ms: inputs.iter().map(|o| o.oldest_ms).min().unwrap_or(0),
+            newest_ms: inputs.iter().map(|o| o.newest_ms).max().unwrap_or(0),
+        };
+        shard
+            .replace(&replaced, Some(written), rewrite.untrimmed)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Deletes the files of objects no shard lists any more.
+///
+/// Takes up to `limit` objects dropped at or before `before_ms` and returns
+/// how many it deleted. The host chooses the node that runs this and how
+/// long a dropped object waits, so reads in flight can finish.
+pub async fn sweep(
+    manifest: &dyn Manifest,
+    storage: &dyn ObjectStorage,
+    before_ms: i64,
+    limit: usize,
+) -> Result<usize, StreamError> {
+    let object_ids = manifest.removed(before_ms, limit).await?;
+    if object_ids.is_empty() {
+        return Ok(0);
+    }
+    let paths: Vec<ObjectPath> = object_ids
+        .iter()
+        .map(|object_id| ObjectPath {
+            bucket_id: storage.bucket_id(),
+            key: gen_object_key(0, *object_id),
+        })
+        .collect();
+    storage.delete(&paths).await?;
+    manifest.forget(&object_ids).await?;
+    Ok(object_ids.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use bytes::Bytes;
+    use s3stream_codec::StreamRecordBatch;
+    use s3stream_object::{MemoryObjectStorage, NOOP_OFFSET};
+
+    use super::*;
+    use crate::shard::index::Readers;
+    use crate::shard::memory::MemoryManifest;
+    use crate::shard::shards::Shards;
+
+    const SHARD: u64 = 1;
+    const HOUR: i64 = 60 * 60 * 1000;
+
+    fn sized(object_id: u64, sequence: u64, size: u64, at_ms: i64) -> Object {
+        Object {
+            object_id,
+            size,
+            attributes: ObjectAttributes::default(),
+            first: sequence,
+            last: sequence,
+            oldest_ms: at_ms,
+            newest_ms: at_ms,
+        }
+    }
+
+    fn sizes(sizes: &[u64]) -> Vec<Object> {
+        sizes
+            .iter()
+            .zip(0..)
+            .map(|(size, at)| sized(at, at, *size, 0))
+            .collect()
+    }
+
+    #[test]
+    fn too_few_neighbours_are_left_alone() {
+        let config = CompactConfig::default();
+        assert_eq!(plan(&sizes(&[10, 10, 10]), &config), None);
+        assert_eq!(plan(&[], &config), None);
+    }
+
+    #[test]
+    fn the_oldest_run_of_alike_neighbours_is_merged() {
+        let config = CompactConfig::default();
+        assert_eq!(plan(&sizes(&[10, 12, 9, 11]), &config), Some(0..4));
+        assert_eq!(
+            plan(&sizes(&[1000, 10, 12, 9, 11, 10]), &config),
+            Some(1..6)
+        );
+        assert_eq!(plan(&sizes(&[10, 10, 1000, 10, 10]), &config), None);
+    }
+
+    #[test]
+    fn a_merge_stays_within_the_size_and_time_limits() {
+        let config = CompactConfig {
+            max_object_size: 35,
+            ..CompactConfig::default()
+        };
+        assert_eq!(plan(&sizes(&[10, 10, 10, 10, 10]), &config), None);
+
+        let config = CompactConfig {
+            window_ms: HOUR,
+            ..CompactConfig::default()
+        };
+        let mut objects = sizes(&[10, 10, 10, 10, 10, 10]);
+        for (object, hours) in objects.iter_mut().zip([0, 0, 2, 2, 2, 2]) {
+            object.oldest_ms = hours * HOUR;
+            object.newest_ms = hours * HOUR;
+        }
+        assert_eq!(plan(&objects, &config), Some(2..6));
+    }
+
+    struct Fixed(HashMap<u64, Retention>);
+
+    #[async_trait]
+    impl Policy for Fixed {
+        async fn retention(&self, stream_id: u64) -> Result<Retention, StreamError> {
+            Ok(*self.0.get(&stream_id).unwrap_or(&Retention::FOREVER))
+        }
+    }
+
+    struct Fixture {
+        manifest: Arc<MemoryManifest>,
+        storage: Arc<MemoryObjectStorage>,
+        shards: Shards,
+        shard: Arc<Shard>,
+        next_object_id: u64,
+    }
+
+    async fn fixture() -> Fixture {
+        let manifest = Arc::new(MemoryManifest::new());
+        let storage = Arc::new(MemoryObjectStorage::new(0));
+        let shared: Arc<dyn ObjectStorage> = storage.clone();
+        let shards = Shards::new(manifest.clone(), Arc::new(Readers::new(shared, usize::MAX)));
+        let shard = shards.adopt(SHARD, manifest.assign(SHARD)).await.unwrap();
+        Fixture {
+            manifest,
+            storage,
+            shards,
+            shard,
+            next_object_id: 100,
+        }
+    }
+
+    impl Fixture {
+        /// Uploads an object holding `[start, end)` of each given stream,
+        /// one record to an offset, written at `at_ms`.
+        async fn upload(&mut self, streams: &[(u64, u64, u64)], at_ms: i64) -> u64 {
+            let object_id = self.next_object_id;
+            self.next_object_id += 1;
+            let mut writer = ObjectWriter::open(
+                object_id,
+                self.storage.as_ref(),
+                64,
+                16 << 20,
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+            for (stream_id, start, end) in streams {
+                let records: Vec<StreamRecordBatch> = (*start..*end)
+                    .map(|offset| {
+                        StreamRecordBatch::new(
+                            *stream_id,
+                            SHARD,
+                            offset,
+                            1,
+                            Bytes::from_static(&[7; 40]),
+                        )
+                    })
+                    .collect();
+                writer.write(*stream_id, &records).await.unwrap();
+            }
+            writer.close().await.unwrap();
+            self.shard
+                .upload(Written {
+                    object_id,
+                    size: writer.size(),
+                    attributes: ObjectAttributes::default(),
+                    oldest_ms: at_ms,
+                    newest_ms: at_ms,
+                })
+                .await
+                .unwrap();
+            object_id
+        }
+
+        fn compactor(&self, retention: &[(u64, Retention)]) -> Compactor {
+            let storage: Arc<dyn ObjectStorage> = self.storage.clone();
+            Compactor::new(
+                storage,
+                Arc::new(Fixed(retention.iter().copied().collect())),
+                CompactConfig::default(),
+            )
+        }
+
+        fn ids(&self) -> Vec<u64> {
+            self.shard
+                .index()
+                .objects()
+                .iter()
+                .map(|object| object.object_id)
+                .collect()
+        }
+
+        /// The first and one past the last offset readable from `from`.
+        async fn readable(&self, stream_id: u64, from: u64) -> Option<(u64, u64)> {
+            let located = self
+                .shard
+                .index()
+                .locate(stream_id, from, NOOP_OFFSET, usize::MAX)
+                .await
+                .unwrap();
+            let mut records = Vec::new();
+            for object in located {
+                for block in &object.blocks {
+                    let data = object.reader.read_block(block).await.unwrap();
+                    records.extend(decode_data_block(&data).unwrap());
+                }
+            }
+            for pair in records.windows(2) {
+                assert_eq!(pair[0].last_offset(), pair[1].base_offset());
+            }
+            Some((
+                records.first()?.base_offset(),
+                records.last()?.last_offset(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merge_keeps_every_record_in_one_object() {
+        let mut f = fixture().await;
+        let mut uploaded = Vec::new();
+        for round in 0..4u64 {
+            let streams = [(5, round * 3, round * 3 + 3), (9, round, round + 1)];
+            uploaded.push(f.upload(&streams, 0).await);
+        }
+
+        let compactor = f.compactor(&[]);
+        assert!(compactor.compact(&f.shard, 0).await.unwrap());
+        assert!(!compactor.compact(&f.shard, 0).await.unwrap());
+
+        let objects = f.shard.index().objects();
+        assert_eq!(objects.len(), 1);
+        assert_eq!((objects[0].first, objects[0].last), (0, 3));
+        assert_eq!(f.readable(5, 0).await, Some((0, 12)));
+        assert_eq!(f.readable(9, 0).await, Some((0, 4)));
+        assert_eq!(f.manifest.load(SHARD).await.unwrap().objects, *objects);
+
+        let mut dropped = f.manifest.removed(i64::MAX, 10).await.unwrap();
+        dropped.sort_unstable();
+        assert_eq!(dropped, uploaded);
+    }
+
+    #[tokio::test]
+    async fn dropped_objects_are_deleted_once_swept() {
+        let mut f = fixture().await;
+        for round in 0..4u64 {
+            f.upload(&[(5, round, round + 1)], 0).await;
+        }
+        f.compactor(&[]).compact(&f.shard, 0).await.unwrap();
+        let kept = f.ids();
+
+        assert_eq!(
+            sweep(f.manifest.as_ref(), f.storage.as_ref(), 0, 10)
+                .await
+                .unwrap(),
+            0
+        );
+        let deleted = sweep(f.manifest.as_ref(), f.storage.as_ref(), i64::MAX, 10)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 4);
+        assert!(f.manifest.removed(i64::MAX, 10).await.unwrap().is_empty());
+        assert_eq!(f.ids(), kept);
+        assert_eq!(f.readable(5, 0).await, Some((0, 4)));
+    }
+
+    #[tokio::test]
+    async fn aged_records_go_but_a_stream_keeps_its_last_block() {
+        let mut f = fixture().await;
+        f.upload(&[(5, 0, 4), (9, 0, 4)], 0).await;
+        f.upload(&[(9, 4, 8)], 10 * HOUR).await;
+        let age = Retention::Kept {
+            age_ms: Some(u64::try_from(HOUR).unwrap()),
+            bytes: None,
+        };
+        let compactor = f.compactor(&[(5, age), (9, age)]);
+
+        let rewritten = compactor.expire(&f.shard, 10 * HOUR).await.unwrap();
+        assert_eq!(rewritten, 1);
+
+        // Stream 5 ends in the aged object, so its last block stays and its
+        // next offset is still 4. Stream 9 ends in the newer object, so the
+        // aged object keeps nothing of it.
+        assert_eq!(f.shard.index().end(5).await.unwrap(), Some(4));
+        let start = f.shard.index().start(5).await.unwrap().unwrap();
+        assert!(start > 0 && start < 4);
+        assert_eq!(f.shard.index().start(9).await.unwrap(), Some(4));
+        assert_eq!(f.readable(9, 4).await, Some((4, 8)));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_stream_is_dropped_whole() {
+        let mut f = fixture().await;
+        f.upload(&[(5, 0, 4)], 0).await;
+        f.upload(&[(5, 4, 8), (9, 0, 1)], 0).await;
+        let compactor = f.compactor(&[(5, Retention::Gone)]);
+
+        assert_eq!(compactor.expire(&f.shard, 0).await.unwrap(), 2);
+        assert_eq!(f.shard.index().end(5).await.unwrap(), None);
+        assert_eq!(f.readable(9, 0).await, Some((0, 1)));
+        assert_eq!(f.ids().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn trimmed_blocks_go_and_the_trim_goes_with_them() {
+        let mut f = fixture().await;
+        f.upload(&[(5, 0, 8), (9, 0, 1)], 0).await;
+        f.upload(&[(5, 8, 10)], 0).await;
+        f.shard.trim(5, 8).await.unwrap();
+        assert_eq!(f.shard.index().start(5).await.unwrap(), Some(0));
+
+        let compactor = f.compactor(&[]);
+        assert_eq!(compactor.expire(&f.shard, 0).await.unwrap(), 1);
+        assert_eq!(f.shard.index().start(5).await.unwrap(), Some(8));
+        assert_eq!(f.readable(5, 8).await, Some((8, 10)));
+        assert_eq!(f.readable(9, 0).await, Some((0, 1)));
+        assert_eq!(f.shard.trimmed(5), None);
+        assert!(f.manifest.load(SHARD).await.unwrap().trims.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_trimmed_to_its_end_still_knows_where_it_ends() {
+        let mut f = fixture().await;
+        f.upload(&[(5, 0, 8)], 0).await;
+        f.shard.trim(5, 8).await.unwrap();
+
+        f.compactor(&[]).expire(&f.shard, 0).await.unwrap();
+        assert_eq!(f.shard.index().end(5).await.unwrap(), Some(8));
+        assert_eq!(f.shard.trimmed(5), Some(8));
+    }
+
+    #[tokio::test]
+    async fn a_byte_budget_keeps_only_the_newest_blocks() {
+        let mut f = fixture().await;
+        f.upload(&[(5, 0, 20)], 0).await;
+        f.upload(&[(5, 20, 22)], 0).await;
+        let newest = f.shard.index().objects()[1].size;
+        let budget = Retention::Kept {
+            age_ms: None,
+            bytes: Some(newest / 2),
+        };
+
+        let compactor = f.compactor(&[(5, budget)]);
+        assert_eq!(compactor.expire(&f.shard, 0).await.unwrap(), 1);
+        let start = f.shard.index().start(5).await.unwrap().unwrap();
+        assert!(start >= 20, "start {start}");
+        assert_eq!(f.shard.index().end(5).await.unwrap(), Some(22));
+        assert_eq!(f.ids().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_object_with_little_to_drop_is_left_alone() {
+        let mut f = fixture().await;
+        f.upload(&[(5, 0, 1), (9, 0, 20)], 0).await;
+        let before = f.ids();
+        let compactor = f.compactor(&[(5, Retention::Gone)]);
+
+        assert_eq!(compactor.expire(&f.shard, 0).await.unwrap(), 0);
+        assert_eq!(f.ids(), before);
+    }
+
+    #[tokio::test]
+    async fn a_released_shard_takes_no_rewrite() {
+        let mut f = fixture().await;
+        for round in 0..4u64 {
+            f.upload(&[(5, round, round + 1)], 0).await;
+        }
+        let before = f.ids();
+        f.shards.release(SHARD);
+
+        let refused = f.compactor(&[]).compact(&f.shard, 0).await;
+        assert!(matches!(refused, Err(StreamError::NotServed { .. })));
+        assert_eq!(f.ids(), before);
+    }
+}

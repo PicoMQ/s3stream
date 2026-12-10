@@ -13,18 +13,18 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::Mutex as TokioMutex;
 
-use s3stream_object::{DataBlockIndex, NOOP_OFFSET, S3ObjectMetadata};
+use s3stream_object::{DataBlockIndex, NOOP_OFFSET, ObjectReader};
 
 use crate::api::StreamError;
 use crate::api::results::CacheAccessType;
-use crate::manager::ObjectManager;
+use crate::shard::Shard;
 use crate::storage::ReadDataBlock;
 
 use super::data_block::{DataBlock, DataBlockCache, FreeListenerHandle, GetOptions};
 use super::now_ms;
-use super::object_reader_cache::ObjectReaderCache;
 
-pub const GET_OBJECT_STEP: usize = 4;
+/// How far ahead of the reader one index walk loads block positions.
+const LOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const READAHEAD_SIZE_UNIT: usize = 1024 * 1024 / 2;
 const READAHEAD_RESET_COLD_DOWN_MS: u64 = 60_000;
 const READAHEAD_AVAILABLE_BYTES_THRESHOLD: i64 = 32 * 1024 * 1024;
@@ -40,13 +40,11 @@ pub fn max_readahead_size() -> usize {
 }
 
 pub(crate) struct ReaderDeps {
-    pub object_manager: Arc<dyn ObjectManager>,
-    pub readers: Arc<ObjectReaderCache>,
     pub data_block_cache: Arc<DataBlockCache>,
 }
 
 struct BlockSlot {
-    metadata: S3ObjectMetadata,
+    reader: Arc<ObjectReader>,
     index: DataBlockIndex,
     data: Option<Arc<DataBlock>>,
     free_listener: Option<FreeListenerHandle>,
@@ -91,6 +89,7 @@ struct ReaderState {
 }
 
 pub struct StreamReader {
+    shard: Arc<Shard>,
     stream_id: u64,
     deps: Arc<ReaderDeps>,
     state: Arc<TokioMutex<ReaderState>>,
@@ -116,8 +115,19 @@ enum WalkOutcome {
 }
 
 impl StreamReader {
-    pub(crate) fn new(stream_id: u64, next_read_offset: u64, deps: Arc<ReaderDeps>) -> Arc<Self> {
+    /// Whether this reader walks the index of this adoption of the shard.
+    pub(crate) fn serves(&self, shard: &Arc<Shard>) -> bool {
+        Arc::ptr_eq(&self.shard, shard)
+    }
+
+    pub(crate) fn new(
+        shard: Arc<Shard>,
+        stream_id: u64,
+        next_read_offset: u64,
+        deps: Arc<ReaderDeps>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            shard,
             stream_id,
             deps,
             state: Arc::new(TokioMutex::new(ReaderState {
@@ -454,7 +464,7 @@ impl StreamReader {
                 *remaining -= index.size as i64;
             }
             first = false;
-            let reader = self.deps.readers.get(&slot.metadata);
+            let reader = Arc::clone(&slot.reader);
             let handle = self.deps.data_block_cache.get_block_handle(
                 GetOptions { readahead },
                 reader,
@@ -500,32 +510,26 @@ impl StreamReader {
                 .max(self.next_read_offset());
             (state.blocks_epoch, next)
         };
-        let objects = self
-            .deps
-            .object_manager
-            .get_objects(
+        let located = self
+            .shard
+            .index()
+            .locate(
                 self.stream_id,
                 next_loading_offset,
                 end_offset.unwrap_or(NOOP_OFFSET),
-                GET_OBJECT_STEP,
+                LOAD_BYTES,
             )
             .await?;
-        let mut next_find_offset = next_loading_offset;
-        for metadata in objects {
-            let reader = self.deps.readers.get(&metadata);
-            let find = reader
-                .find(self.stream_id, next_find_offset, NOOP_OFFSET, usize::MAX)
-                .await?;
+        for object in located {
             let mut state = self.state.lock().await;
             if state.blocks_epoch != epoch {
                 // The window was reset while we were fetching. Discard.
                 return Ok(());
             }
-            for index in find.blocks {
-                if !Self::put_block(&mut state, self.next_read_offset(), &metadata, index) {
+            for index in object.blocks {
+                if !Self::put_block(&mut state, self.next_read_offset(), &object.reader, index) {
                     return Err(StreamError::BlockNotContinuous);
                 }
-                next_find_offset = index.end_offset();
             }
         }
         Ok(())
@@ -534,7 +538,7 @@ impl StreamReader {
     fn put_block(
         state: &mut ReaderState,
         next_read_offset: u64,
-        metadata: &S3ObjectMetadata,
+        reader: &Arc<ObjectReader>,
         index: DataBlockIndex,
     ) -> bool {
         match state.last_block {
@@ -561,7 +565,7 @@ impl StreamReader {
         state.blocks.insert(
             index.start_offset,
             BlockSlot {
-                metadata: metadata.clone(),
+                reader: Arc::clone(reader),
                 index,
                 data: None,
                 free_listener: None,

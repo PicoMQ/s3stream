@@ -24,8 +24,12 @@ pub struct ReadDataBlock {
 /// The engine's storage abstraction (S3Stream sits on top of this).
 #[async_trait]
 pub trait Storage: Send + Sync {
-    /// Start: run WAL recovery to completion, then accept traffic.
+    /// Opens the WAL. Recovery is a separate step, run once the host has
+    /// adopted this node's shards.
     async fn startup(&self) -> Result<(), StreamError>;
+
+    /// Replays this node's WAL into the shards it serves.
+    async fn recover(&self) -> Result<(), StreamError>;
 
     async fn shutdown(&self);
 
@@ -57,6 +61,7 @@ pub trait Storage: Send + Sync {
     async fn read(
         &self,
         context: FetchContext,
+        shard_id: u64,
         stream_id: u64,
         start_offset: u64,
         end_offset: u64,

@@ -1,74 +1,57 @@
+//! s3stream: streams stored in shards on object storage.
+//!
+//! A host splits its streams over shards and decides which node serves each
+//! shard. It keeps one thing durable for the engine, each shard's list of
+//! objects, behind [`Manifest`]. Everything else about a stream is read from
+//! the objects themselves.
+
 pub mod config;
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use async_trait::async_trait;
-use s3stream_core::api::StreamError;
 use s3stream_core::cache::blockcache::StreamReaders;
-use s3stream_core::compact::{CompactionConfig, CompactionManager};
 use s3stream_core::failover::WalRecover;
-use s3stream_core::manager::{
-    HookedObjectManager, HookedStreamManager, ObjectManager, StreamManager,
-};
+use s3stream_core::shard::{CompactConfig, Compactor, KeepAll, Readers, Shards, sweep};
 use s3stream_core::storage::s3_storage::{LogStorageFailureHandler, S3Storage, S3StorageConfig};
-use s3stream_core::stream_client::{S3StreamClient, StreamClientConfig};
+use s3stream_core::stream_client::S3StreamClient;
 use s3stream_core::throttle::build_network_limiters;
-use s3stream_core::{Storage, StreamClient, ThrottledObjectStorage};
+use s3stream_core::{Storage, ThrottledObjectStorage};
 use s3stream_object::{ObjectStorage, RetryingObjectStorage};
 use s3stream_wal::WriteAheadLog;
 
 pub use config::{Config, NetworkBandwidthMode};
 
-// Public API re-exports (hosts should only need `use s3stream::...`).
 pub use s3stream_codec::StreamRecordBatch;
-pub use s3stream_core::api::{
-    AppendResult, Client, CreateStreamOptions, FetchResult, KVClient, KeyValue, OpenStreamOptions,
-    PendingAppend, RecordBatch, Stream,
-};
+pub use s3stream_core::api::{AppendResult, FetchResult, PendingAppend, RecordBatch, Stream};
 pub use s3stream_core::context::{AppendContext, FetchContext};
-pub use s3stream_core::manager::{
-    CommitStreamSetObjectRequest, CommitStreamSetObjectResponse, CompactStreamObjectRequest,
-    StreamMetadata, StreamObject,
-};
-// Metadata-plane host surface: everything a `StreamManager`/`ObjectManager`/`KVClient`
-// implementation needs, so hosts depend only on this facade and never on engine internals.
-pub use s3stream_core::compact::{CompactOperations, CompactionLevel};
-pub use s3stream_core::index::LocalStreamRangeIndexCache;
-pub use s3stream_core::manager::{
-    ObjectManager as ObjectManagerTrait, StreamManager as StreamManagerTrait, StreamState,
-};
-pub use s3stream_core::memory::{MemoryKvClient, MemoryMetadataManager};
 /// Metric names/labels (`kafka_stream_*`) and recording helpers. Hosts install a
 /// [`metrics`](https://docs.rs/metrics) recorder to export them.
 pub use s3stream_core::metrics;
+pub use s3stream_core::shard::{
+    Change, Extent, Loaded, Manifest, MemoryManifest, Object, Policy, Retention, Trim, apply,
+};
 pub use s3stream_core::{
     DefaultFailoverFactory, Failover, FailoverFactory, FailoverRequest, FailoverResponse,
-    StorageFailureHandler, StreamClient as StreamClientTrait, StreamError as Error,
+    StorageFailureHandler, StreamClient, StreamError as Error,
 };
-pub use s3stream_object::{
-    NOOP_OBJECT_ID, ObjectAttributes, ObjectStreamRange, S3ObjectType, StreamOffsetRange,
-};
-pub use s3stream_object::{ObjectStorage as ObjectStorageTrait, S3ObjectMetadata};
-// ObjectStorage.delete): hosts deleting engine objects by id need the key
-// scheme and path/error types.
-pub use s3stream_object::{IdUri, MemoryObjectStorage, ObjectStoreAdapter};
+pub use s3stream_object::ObjectStorage as ObjectStorageTrait;
+pub use s3stream_object::{IdUri, MemoryObjectStorage, ObjectAttributes, ObjectStoreAdapter};
 pub use s3stream_object::{ObjectError, ObjectPath, gen_object_key};
 pub use s3stream_wal::object::{ObjectReservationService, ObjectWalConfig, ObjectWalService};
 pub use s3stream_wal::{
     OpenMode, ReservationService, WalError, WriteAheadLog as WriteAheadLogTrait,
 };
 
-/// A wired, started engine: storage pipeline + stream client + compaction.
-///
-/// Shutdown ordering: streams close (uploading buffered data), then
-/// compaction and storage stop.
+/// A wired, started engine: storage pipeline, stream client and failover.
 pub struct S3StreamEngine {
     stream_client: Arc<S3StreamClient>,
     storage: Arc<S3Storage>,
-    compaction: Option<Arc<CompactionManager>>,
-    range_index_cache: Arc<LocalStreamRangeIndexCache>,
-    kv_client: Arc<dyn KVClient>,
     failover: Arc<Failover>,
+    shards: Arc<Shards>,
+    compactor: Arc<Compactor>,
+    object_storage: Arc<dyn ObjectStorage>,
+    compaction: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl S3StreamEngine {
@@ -76,68 +59,53 @@ impl S3StreamEngine {
         Arc::clone(&self.stream_client) as Arc<dyn StreamClient>
     }
 
-    /// Host handle for replaying confirmed WAL/objects into the snapshot-read cache.
-    ///
-    pub fn snapshot_read_cache(&self) -> s3stream_core::SnapshotReadCache {
-        self.storage.snapshot_read_cache()
+    /// Replays a dead node's WAL into the shards adopted from it. The host
+    /// adopts those shards here first.
+    pub async fn failover(&self, request: FailoverRequest) -> Result<FailoverResponse, Error> {
+        self.failover.failover(request).await
     }
 
-    /// The stream-set object compaction manager (None when disabled).
-    pub fn compaction_manager(&self) -> Option<Arc<CompactionManager>> {
-        self.compaction.clone()
+    /// Compacts every served shard once, now. Returns how many rewrites it
+    /// made.
+    pub async fn compact(&self) -> usize {
+        self.compactor.pass(&self.shards, now_ms()).await
     }
 
-    /// The node-local stream range index (hosts use `search_object_id` to
-    /// resolve cold-read start objects without a metadata-plane round trip).
-    pub fn range_index_cache(&self) -> Arc<LocalStreamRangeIndexCache> {
-        Arc::clone(&self.range_index_cache)
+    /// Deletes the files of up to `limit` objects that were dropped from
+    /// their shard at or before `before_ms`. The host runs this on one node
+    /// and chooses how long a dropped object waits.
+    pub async fn sweep(&self, before_ms: i64, limit: usize) -> Result<usize, Error> {
+        let manifest = self.shards.manifest();
+        sweep(manifest.as_ref(), &*self.object_storage, before_ms, limit).await
     }
 
-    /// Graceful shutdown: close all streams (force-uploads buffered data), stop
-    /// compaction, stop the storage pipeline and WAL.
+    /// Uploads what is buffered, then stops the storage pipeline and WAL.
     pub async fn shutdown(&self) {
-        self.stream_client.shutdown().await;
         if let Some(compaction) = &self.compaction {
-            compaction.shutdown();
+            compaction.abort();
         }
+        self.stream_client.shutdown().await;
         self.storage.shutdown().await;
     }
 }
 
-#[async_trait]
-impl Client for S3StreamEngine {
-    async fn start(&self) -> Result<(), StreamError> {
-        Ok(())
-    }
-
-    async fn shutdown(&self) {
-        S3StreamEngine::shutdown(self).await;
-    }
-
-    fn stream_client(&self) -> Arc<dyn StreamClient> {
-        Arc::clone(&self.stream_client) as Arc<dyn StreamClient>
-    }
-
-    fn kv_client(&self) -> Arc<dyn KVClient> {
-        Arc::clone(&self.kv_client)
-    }
-
-    async fn failover(&self, request: FailoverRequest) -> Result<FailoverResponse, StreamError> {
-        self.failover.failover(request).await
-    }
+fn now_ms() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Builder wiring the engine from config + host-provided managers: object
+/// Builder wiring the engine from config and the host's manifest: object
 /// storage from bucket URIs, the object WAL from `wal_config`, then storage,
-/// block cache, compaction, and the stream client.
+/// block cache and the stream client.
 pub struct S3StreamBuilder {
     config: Config,
     object_storage: Option<Arc<dyn ObjectStorage>>,
     wal: Option<Arc<dyn WriteAheadLog>>,
-    object_manager: Option<Arc<dyn ObjectManager>>,
-    stream_manager: Option<Arc<dyn StreamManager>>,
+    manifest: Option<Arc<dyn Manifest>>,
+    policy: Option<Arc<dyn Policy>>,
     failure_handler: Option<Arc<dyn StorageFailureHandler>>,
-    kv_client: Option<Arc<dyn KVClient>>,
     failover_factory: Option<Arc<dyn FailoverFactory>>,
 }
 
@@ -147,10 +115,9 @@ impl S3StreamBuilder {
             config,
             object_storage: None,
             wal: None,
-            object_manager: None,
-            stream_manager: None,
+            manifest: None,
+            policy: None,
             failure_handler: None,
-            kv_client: None,
             failover_factory: None,
         }
     }
@@ -167,13 +134,14 @@ impl S3StreamBuilder {
         self
     }
 
-    pub fn object_manager(mut self, manager: Arc<dyn ObjectManager>) -> Self {
-        self.object_manager = Some(manager);
+    pub fn manifest(mut self, manifest: Arc<dyn Manifest>) -> Self {
+        self.manifest = Some(manifest);
         self
     }
 
-    pub fn stream_manager(mut self, manager: Arc<dyn StreamManager>) -> Self {
-        self.stream_manager = Some(manager);
+    /// What compaction keeps (default: everything, forever).
+    pub fn policy(mut self, policy: Arc<dyn Policy>) -> Self {
+        self.policy = Some(policy);
         self
     }
 
@@ -185,35 +153,22 @@ impl S3StreamBuilder {
         self
     }
 
-    /// The KV client returned by `Client::kv_client`. The default is the
-    /// in-memory `MemoryKvClient`. Production hosts must pass a durable one.
-    pub fn kv_client(mut self, kv_client: Arc<dyn KVClient>) -> Self {
-        self.kv_client = Some(kv_client);
-        self
-    }
-
     /// Override the failover factory (default: `DefaultFailoverFactory`
-    /// building the dead node's WAL from the request URI). Hosts override
-    /// this e.g. to bind managers to the dead node's id/epoch.
+    /// building the dead node's WAL from the request URI).
     pub fn failover_factory(mut self, factory: Arc<dyn FailoverFactory>) -> Self {
         self.failover_factory = Some(factory);
         self
     }
 
-    /// Wire everything, run startup (WAL recovery), return the engine.
-    pub async fn build(self) -> Result<S3StreamEngine, StreamError> {
+    /// Wires everything and opens the WAL. The host then adopts this node's
+    /// shards and calls `recover` on the stream client before serving.
+    pub async fn build(self) -> Result<S3StreamEngine, Error> {
         let config = self.config;
         config.validate()?;
-        let object_manager = self
-            .object_manager
-            .ok_or_else(|| StreamError::Unexpected("object_manager is required".into()))?;
-        let stream_manager = self
-            .stream_manager
-            .ok_or_else(|| StreamError::Unexpected("stream_manager is required".into()))?;
+        let manifest = self
+            .manifest
+            .ok_or_else(|| Error::Unexpected("manifest is required".into()))?;
 
-        // →
-        // `GlobalNetworkBandwidthLimiters.setup(mode, baseline, refillPeriod)`.
-        // no process singleton. The builder owns the pair. Baseline 0
         // Zero rate disables throttling.
         let limiters = if config.network_baseline_bandwidth > 0 {
             let (inbound, outbound) = build_network_limiters(
@@ -225,9 +180,8 @@ impl S3StreamBuilder {
         } else {
             None
         };
-        // Inject the same inbound/outbound limiters into every object storage
-        // built here. Retry wraps outermost so each retry attempt debits
-        // bandwidth.
+        // The same limiters go into every object storage built here. Retry
+        // wraps outermost so each retry attempt debits bandwidth.
         let resilient = |storage: Arc<dyn ObjectStorage>| -> Arc<dyn ObjectStorage> {
             let storage: Arc<dyn ObjectStorage> = match &limiters {
                 Some((inbound, outbound)) => Arc::new(ThrottledObjectStorage::new(
@@ -244,35 +198,13 @@ impl S3StreamBuilder {
         let object_storage: Arc<dyn ObjectStorage> = resilient(match self.object_storage {
             Some(storage) => storage,
             None => {
-                let uri = config.data_buckets.first().ok_or_else(|| {
-                    StreamError::Unexpected("config.data_buckets is empty".into())
-                })?;
+                let uri = config
+                    .data_buckets
+                    .first()
+                    .ok_or_else(|| Error::Unexpected("config.data_buckets is empty".into()))?;
                 Arc::new(ObjectStoreAdapter::from_bucket_uri(uri)?)
             }
         });
-
-        // `localIndexCache = LocalStreamRangeIndexCache
-        // .create(). LocalIndexCache.init(nodeId, backgroundObjectStorage).
-        // Inline. There is no 10ms batch-upload scheduler to start (uploads coalesce
-        // on the cache's async mutex).
-        let range_index_cache = Arc::new(
-            LocalStreamRangeIndexCache::init(config.node_id, Arc::clone(&object_storage)).await,
-        );
-        // Raw (unhooked) managers for the failover factory: recovered commits
-        // belong to the DEAD node and must not feed this node's local range
-        // index.
-        let raw_object_manager = Arc::clone(&object_manager);
-        let raw_stream_manager = Arc::clone(&stream_manager);
-        // Index-cache hooks are expressed as decorators so every engine
-        // consumer sees the hooked managers.
-        let object_manager: Arc<dyn ObjectManager> = Arc::new(HookedObjectManager::new(
-            object_manager,
-            Arc::clone(&range_index_cache) as _,
-        ));
-        let stream_manager: Arc<dyn StreamManager> = Arc::new(HookedStreamManager::new(
-            stream_manager,
-            Arc::clone(&range_index_cache) as _,
-        ));
 
         // WAL: explicit override, else an object WAL on the wal_config bucket.
         // An overridden WAL owns its storage. Only the WAL built here gets the
@@ -281,7 +213,7 @@ impl S3StreamBuilder {
             Some(wal) => wal,
             None => {
                 let mut wal_config = ObjectWalConfig::from_uri_or_defaults(&config.wal_config)
-                    .map_err(StreamError::from)?;
+                    .map_err(Error::from)?;
                 wal_config.cluster_id = config.cluster_id.clone();
                 wal_config.node_id = config.node_id;
                 wal_config.epoch = config.node_epoch;
@@ -292,121 +224,82 @@ impl S3StreamBuilder {
             }
         };
 
-        // Cold read path: StreamReaders (readahead + DataBlockCache).
-        let block_cache = StreamReaders::new(
-            config.block_cache_size,
-            Arc::clone(&object_manager),
-            Arc::clone(&object_storage),
-            4,
-        );
+        let index_cache_size = usize::try_from(config.index_cache_size).unwrap_or(usize::MAX);
+        let readers = Arc::new(Readers::new(Arc::clone(&object_storage), index_cache_size));
+        let shards = Arc::new(Shards::new(manifest, readers));
 
         let storage_config = S3StorageConfig {
             wal_cache_size: config.wal_cache_size,
             wal_upload_threshold: config.wal_upload_threshold,
             wal_upload_interval_ms: config.wal_upload_interval_ms,
-            stream_split_size: config.stream_split_size,
-            max_stream_num_per_stream_set_object: config.max_stream_num_per_stream_set_object,
             object_block_size: config.object_block_size,
             object_part_size: config.object_part_size,
-            snapshot_read_enable: config.snapshot_read_enable,
         };
         let storage = Arc::new(S3Storage::new(
             storage_config.clone(),
             Arc::clone(&wal),
-            block_cache,
+            StreamReaders::new(config.block_cache_size, 4),
             Arc::clone(&object_storage),
-            Arc::clone(&object_manager),
-            Arc::clone(&stream_manager),
+            Arc::clone(&shards),
             self.failure_handler
                 .unwrap_or_else(|| Arc::new(LogStorageFailureHandler)),
-            // The facade has no zerozone decoder.
-            // Hosts that replay linked WAL records pass one into `SnapshotReadCache::new`.
-            None,
         ));
-        // WAL start + recovery before serving traffic.
         storage.startup().await?;
 
-        match object_manager.get_server_objects().await {
-            Ok(objects) => {
-                let live: std::collections::HashSet<u64> =
-                    objects.iter().map(|m| m.object_id).collect();
-                if let Err(e) = range_index_cache.async_prune(&live).await {
-                    tracing::warn!(error = %e, "range index prune after startup failed");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "skipping range index prune: {e}"),
-        }
-
-        let compaction = if config.compaction_interval_ms > 0 {
-            let compaction = CompactionManager::new(
-                CompactionConfig {
-                    compaction_interval_min: (config.compaction_interval_ms / 60_000).max(1),
-                    stream_split_size: config.stream_split_size,
-                    object_part_size: config.object_part_size,
-                    ..CompactionConfig::defaults()
-                },
-                Arc::clone(&object_manager),
-                Arc::clone(&stream_manager),
-                Arc::clone(&object_storage),
-            );
-            compaction.start();
-            Some(compaction)
-        } else {
-            None
-        };
-
-        let stream_client = S3StreamClient::new(
+        let stream_client = Arc::new(S3StreamClient::new(
             Arc::clone(&storage) as Arc<dyn Storage>,
-            stream_manager,
-            object_manager,
-            Arc::clone(&object_storage),
-            StreamClientConfig::default(),
-        );
+            Arc::clone(&shards),
+        ));
 
-        // Failover over a factory of
-        // failover-mode managers plus a recover callback into `storage.recover`
-        // (upload the dead node's uncommitted WAL tail, reset its WAL, close its
-        // opening streams).
         let failover_factory: Arc<dyn FailoverFactory> = match self.failover_factory {
             Some(factory) => factory,
-            None => Arc::new(DefaultFailoverFactory::new(
-                config.cluster_id.clone(),
-                raw_stream_manager,
-                raw_object_manager,
-            )),
+            None => Arc::new(DefaultFailoverFactory::new(config.cluster_id.clone())),
         };
         let recover: WalRecover = {
-            let storage_config = storage_config.clone();
             let object_storage = Arc::clone(&object_storage);
-            Arc::new(move |wal, stream_manager, object_manager| {
+            let shards = Arc::clone(&shards);
+            Arc::new(move |wal| {
                 let storage_config = storage_config.clone();
                 let object_storage = Arc::clone(&object_storage);
+                let shards = Arc::clone(&shards);
                 Box::pin(async move {
-                    S3Storage::recover(
-                        &storage_config,
-                        &*wal,
-                        &object_storage,
-                        &*stream_manager,
-                        &object_manager,
-                    )
-                    .await
+                    S3Storage::recover(&storage_config, &*wal, &object_storage, &shards).await
                 })
             })
         };
         let failover = Arc::new(Failover::new(failover_factory, recover));
 
-        let kv_client: Arc<dyn KVClient> = match self.kv_client {
-            Some(kv) => kv,
-            None => MemoryKvClient::new(),
-        };
+        let compactor = Arc::new(Compactor::new(
+            Arc::clone(&object_storage),
+            self.policy.unwrap_or_else(|| Arc::new(KeepAll)),
+            CompactConfig {
+                object_block_size: config.object_block_size,
+                object_part_size: config.object_part_size,
+                ..CompactConfig::default()
+            },
+        ));
+        let compaction = (config.compaction_interval_ms > 0).then(|| {
+            let compactor = Arc::clone(&compactor);
+            let shards = Arc::clone(&shards);
+            let interval = Duration::from_millis(config.compaction_interval_ms);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    compactor.pass(&shards, now_ms()).await;
+                }
+            })
+        });
 
         Ok(S3StreamEngine {
             stream_client,
             storage,
-            compaction,
-            range_index_cache,
-            kv_client,
             failover,
+            shards,
+            compactor,
+            object_storage,
+            compaction,
         })
     }
 }
@@ -417,183 +310,295 @@ mod tests {
 
     use super::*;
 
-    /// End-to-end through the public facade: build over in-memory storage, create a
-    /// stream, append, fetch back, close, reopen at a higher epoch, read again.
-    #[tokio::test]
-    async fn end_to_end_append_fetch_reopen() {
-        let manager = MemoryMetadataManager::new();
-        let object_storage: Arc<dyn ObjectStorage> =
-            Arc::new(s3stream_object::MemoryObjectStorage::new(0));
-        let wal_storage: Arc<dyn ObjectStorage> =
-            Arc::new(s3stream_object::MemoryObjectStorage::new(1));
-        let mut wal_config = ObjectWalConfig::defaults();
-        wal_config.cluster_id = "facade-test".into();
-        wal_config.node_id = 1;
-        wal_config.epoch = 1;
-        let engine = S3StreamBuilder::new(Config::default())
-            .object_storage(object_storage)
-            .write_ahead_log(Arc::new(ObjectWalService::new(wal_storage, wal_config)))
-            .object_manager(manager.clone())
-            .stream_manager(manager.clone())
-            .build()
-            .await
-            .unwrap();
+    const CLUSTER: &str = "facade-test";
+    const WAL_URI: &str = "0@mem://wal";
+    const SHARD: u64 = 3;
+    const STREAM: u64 = 42;
 
-        let client = engine.stream_client();
-        let options = CreateStreamOptions {
-            epoch: 1,
-            ..Default::default()
-        };
-        let stream = client.create_and_open_stream(options).await.unwrap();
-        let stream_id = stream.stream_id();
+    struct Cluster {
+        manifest: Arc<MemoryManifest>,
+        storage: Arc<dyn ObjectStorage>,
+        reservation: Arc<ObjectReservationService>,
+    }
 
-        for i in 0..10u64 {
-            let result = stream
-                .append(
-                    AppendContext::default(),
-                    RecordBatch::new(1, 0, Bytes::from(vec![i as u8; 128])),
-                )
+    impl Cluster {
+        fn new() -> Self {
+            let storage: Arc<dyn ObjectStorage> = Arc::new(MemoryObjectStorage::new(0));
+            Self {
+                manifest: Arc::new(MemoryManifest::new()),
+                reservation: Arc::new(ObjectReservationService::new(
+                    Arc::clone(&storage),
+                    CLUSTER.into(),
+                    0,
+                )),
+                storage,
+            }
+        }
+
+        async fn node(&self, node_id: u32, node_epoch: u64) -> S3StreamEngine {
+            self.reservation
+                .acquire(node_id, node_epoch, false)
                 .await
                 .unwrap();
-            assert_eq!(result.base_offset, i);
-        }
-        assert_eq!(stream.confirm_offset(), 10);
+            let mut wal_config = ObjectWalConfig::from_uri(WAL_URI).unwrap();
+            wal_config.cluster_id = CLUSTER.into();
+            wal_config.node_id = node_id;
+            wal_config.epoch = node_epoch;
+            wal_config.batch_interval = Duration::from_millis(5);
+            wal_config.reservation_service =
+                Arc::clone(&self.reservation) as Arc<dyn ReservationService>;
+            let wal = Arc::new(ObjectWalService::new(Arc::clone(&self.storage), wal_config));
 
+            S3StreamBuilder::new(Config::default())
+                .object_storage(Arc::clone(&self.storage))
+                .write_ahead_log(wal)
+                .manifest(self.manifest.clone())
+                .failover_factory(Arc::new(DefaultFailoverFactory::with_storage(
+                    CLUSTER,
+                    Arc::clone(&self.storage),
+                )))
+                .build()
+                .await
+                .unwrap()
+        }
+    }
+
+    fn batch(byte: u8) -> RecordBatch {
+        RecordBatch::new(1, 0, Bytes::from(vec![byte; 128]))
+    }
+
+    async fn append(stream: &Arc<dyn Stream>, count: u8) {
+        for _ in 0..count {
+            let byte = u8::try_from(stream.next_offset()).unwrap();
+            stream
+                .append(AppendContext::default(), batch(byte))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn check(stream: &Arc<dyn Stream>, end: u64) {
+        assert_eq!(stream.next_offset(), end);
+        assert_eq!(stream.confirm_offset(), end);
         let fetched = stream
-            .fetch(FetchContext::default(), 2, 7, usize::MAX)
+            .fetch(FetchContext::default(), 0, end, usize::MAX)
             .await
             .unwrap();
-        assert_eq!(fetched.records.first().unwrap().base_offset, 2);
-        assert_eq!(fetched.records.last().unwrap().last_offset, 7);
-        assert_eq!(fetched.records[0].payload, Bytes::from(vec![2u8; 128]));
-
-        assert!(Arc::ptr_eq(&client.get_stream(stream_id).unwrap(), &stream));
-
-        // A second stream so close-time upload commits a real stream SET object
-        // case. And stream objects don't produce range-index entries).
-        let second = client
-            .create_and_open_stream(CreateStreamOptions {
-                epoch: 1,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        second
-            .append(
-                AppendContext::default(),
-                RecordBatch::new(1, 0, Bytes::from(vec![9u8; 64])),
-            )
-            .await
-            .unwrap();
-
-        // Close uploads buffered data and releases the stream at the metadata plane.
-        stream.close().await.unwrap();
-
-        // Wiring check: the commit hook (`HookedObjectManager` →
-        // `LocalStreamRangeIndexCache::update_index_from_request`) fed the local range
-        // index, so the committed stream-set object is resolvable without the
-        // metadata plane. (The hook is fire-and-forget, poll briefly.)
-        let index = engine.range_index_cache();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while index.search_object_id(stream_id, 0).is_none() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "range index never saw the commit"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let offsets: Vec<u64> = fetched.records.iter().map(|r| r.base_offset).collect();
+        assert_eq!(offsets, (0..end).collect::<Vec<_>>());
+        for record in &fetched.records {
+            let byte = u8::try_from(record.base_offset).unwrap();
+            assert_eq!(record.payload, Bytes::from(vec![byte; 128]));
         }
-        second.close().await.unwrap();
+    }
 
-        // Reopen at a higher epoch. Committed data must still be readable.
-        let reopened = client
-            .open_stream(
-                stream_id,
-                OpenStreamOptions {
-                    epoch: 2,
-                    ..Default::default()
-                },
-            )
+    #[tokio::test]
+    async fn a_stream_is_written_and_read_back() {
+        let cluster = Cluster::new();
+        let engine = cluster.node(1, 1).await;
+        let client = engine.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
             .await
             .unwrap();
-        assert_eq!(reopened.next_offset(), 10);
-        let fetched = reopened
-            .fetch(FetchContext::default(), 0, 10, usize::MAX)
-            .await
-            .unwrap();
-        let total: u64 = fetched
-            .records
-            .iter()
-            .map(|r| r.last_offset - r.base_offset)
-            .sum();
-        assert_eq!(total, 10);
+        client.recover().await.unwrap();
 
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        assert_eq!(stream.start_offset().await.unwrap(), 0);
+        append(&stream, 10).await;
+        check(&stream, 10).await;
+
+        let again = client.stream(SHARD, STREAM).await.unwrap();
+        assert!(Arc::ptr_eq(&again, &stream));
+        assert!(matches!(
+            client.stream(SHARD + 1, STREAM + 1).await,
+            Err(Error::NotServed { .. })
+        ));
+        assert!(matches!(
+            client.stream(SHARD + 1, STREAM).await,
+            Err(Error::Unexpected(_))
+        ));
         engine.shutdown().await;
     }
 
-    /// Drive the engine purely through the `Client` trait: start, KV round trip
-    /// (default in-memory KV), and a failover of a dead node whose WAL is empty
-    /// `DefaultS3Client#failover(FailoverRequest)`).
     #[tokio::test]
-    async fn client_trait_kv_and_failover() {
-        let manager = MemoryMetadataManager::new();
-        let object_storage: Arc<dyn ObjectStorage> =
-            Arc::new(s3stream_object::MemoryObjectStorage::new(0));
-        // One shared mem store for this node's WAL and the failover handle, since
-        // `mem://` is not a process singleton.
-        let wal_storage: Arc<dyn ObjectStorage> =
-            Arc::new(s3stream_object::MemoryObjectStorage::new(1));
-        let mut wal_config = ObjectWalConfig::defaults();
-        wal_config.cluster_id = "facade-test".into();
-        wal_config.node_id = 1;
-        wal_config.epoch = 1;
-        let engine = S3StreamBuilder::new(Config::default())
-            .object_storage(object_storage)
-            .write_ahead_log(Arc::new(ObjectWalService::new(
-                Arc::clone(&wal_storage),
-                wal_config,
-            )))
-            .object_manager(manager.clone())
-            .stream_manager(manager.clone())
-            .failover_factory(Arc::new(
-                s3stream_core::DefaultFailoverFactory::with_storage(
-                    "facade-test",
-                    Arc::clone(&wal_storage),
-                    manager.clone(),
-                    manager.clone(),
-                ),
-            ))
-            .build()
+    async fn a_released_shard_is_served_whole_by_the_next_node() {
+        let cluster = Cluster::new();
+        let first = cluster.node(1, 1).await;
+        let client = first.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
             .await
             .unwrap();
-        let client: &dyn Client = &engine;
-        client.start().await.unwrap();
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        append(&stream, 10).await;
 
-        // KV round trip through the default MemoryKvClient.
-        let kv = client.kv_client();
-        kv.put_kv(KeyValue {
-            key: "topic".into(),
-            value: Bytes::from_static(b"42"),
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            kv.get_kv("topic").await.unwrap(),
-            Some(Bytes::from_static(b"42"))
-        );
+        client.release(SHARD).await.unwrap();
+        assert!(matches!(
+            stream.append(AppendContext::default(), batch(0)).await,
+            Err(Error::Closed { .. })
+        ));
+        assert!(matches!(
+            client.stream(SHARD, STREAM).await,
+            Err(Error::NotServed { .. })
+        ));
 
-        // Dead node 9 never wrote a WAL: acquire fences it, start() reports
-        // NotInitialized, failover completes successfully with nothing to recover.
-        let resp = client
+        let second = cluster.node(2, 1).await;
+        let client = second.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .await
+            .unwrap();
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        check(&stream, 10).await;
+        append(&stream, 5).await;
+        check(&stream, 15).await;
+
+        first.shutdown().await;
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn compaction_merges_uploads_and_reads_stay_whole() {
+        let cluster = Cluster::new();
+        let engine = cluster.node(1, 1).await;
+        let client = engine.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let stream = client.stream(SHARD, STREAM).await.unwrap();
+            append(&stream, 5).await;
+            client.release(SHARD).await.unwrap();
+            client
+                .adopt(SHARD, cluster.manifest.assign(SHARD))
+                .await
+                .unwrap();
+        }
+        assert_eq!(cluster.manifest.load(SHARD).await.unwrap().objects.len(), 4);
+
+        assert_eq!(engine.compact().await, 1);
+        assert_eq!(cluster.manifest.load(SHARD).await.unwrap().objects.len(), 1);
+        assert_eq!(engine.sweep(i64::MAX, 100).await.unwrap(), 4);
+
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        check(&stream, 20).await;
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_trim_outlives_the_node_and_compaction_reclaims_it() {
+        let cluster = Cluster::new();
+        let first = cluster.node(1, 1).await;
+        let client = first.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .await
+            .unwrap();
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        append(&stream, 10).await;
+        assert_eq!(stream.trim(6).await.unwrap(), 6);
+        client.release(SHARD).await.unwrap();
+
+        let second = cluster.node(2, 1).await;
+        let client = second.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .await
+            .unwrap();
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        assert_eq!(stream.start_offset().await.unwrap(), 6);
+        assert_eq!(stream.next_offset(), 10);
+        assert!(matches!(
+            stream
+                .fetch(FetchContext::default(), 0, 10, usize::MAX)
+                .await,
+            Err(Error::OffsetOutOfRange { valid_start: 6, .. })
+        ));
+        let fetched = stream
+            .fetch(FetchContext::default(), 6, 10, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(fetched.records[0].base_offset, 6);
+
+        assert_eq!(stream.trim(10).await.unwrap(), 10);
+        second.compact().await;
+        assert_eq!(stream.start_offset().await.unwrap(), 10);
+        append(&stream, 1).await;
+        assert_eq!(stream.next_offset(), 11);
+
+        first.shutdown().await;
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_restarted_node_replays_its_own_wal() {
+        let cluster = Cluster::new();
+        let before = cluster.node(1, 1).await;
+        let client = before.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .await
+            .unwrap();
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        append(&stream, 10).await;
+
+        // The node stops without uploading anything. Its records are in the
+        // WAL only.
+        let after = cluster.node(1, 2).await;
+        let client = after.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .await
+            .unwrap();
+        client.recover().await.unwrap();
+
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        check(&stream, 10).await;
+        after.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_dead_nodes_acked_records_are_served_by_the_node_that_takes_over() {
+        let cluster = Cluster::new();
+        let dead = cluster.node(7, 1).await;
+        let client = dead.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .await
+            .unwrap();
+        let zombie = client.stream(SHARD, STREAM).await.unwrap();
+        append(&zombie, 10).await;
+
+        let alive = cluster.node(8, 1).await;
+        let client = alive.stream_client();
+        client
+            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .await
+            .unwrap();
+        alive
             .failover(FailoverRequest {
-                node_id: 9,
-                node_epoch: 3,
-                wal_config: "0@mem://failover".into(),
+                node_id: 7,
+                node_epoch: 1,
+                wal_config: WAL_URI.into(),
             })
             .await
             .unwrap();
-        assert_eq!(resp.node_id, 9);
-        assert_eq!(resp.node_epoch, 3);
 
-        Client::shutdown(&engine).await;
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        check(&stream, 10).await;
+
+        // The dead node comes back to life. Nothing it writes is
+        // acknowledged, and what the new owner writes is untouched.
+        assert!(
+            zombie
+                .append(AppendContext::default(), batch(0))
+                .await
+                .is_err()
+        );
+        append(&stream, 5).await;
+        check(&stream, 15).await;
+        alive.shutdown().await;
     }
 }

@@ -154,7 +154,7 @@ impl RecoverIterator {
                     let record = &result.record;
                     if (result.record_offset.offset as i64) <= self.trim_offset
                         || (record.stream_id() == TRIM_RECORD_SENTINEL
-                            && record.epoch() == TRIM_RECORD_SENTINEL)
+                            && record.shard_id() == TRIM_RECORD_SENTINEL)
                     {
                         continue;
                     }

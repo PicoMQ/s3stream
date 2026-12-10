@@ -22,22 +22,10 @@ pub const FOOTER_SIZE: usize = 48;
 pub const FOOTER_MAGIC: u64 = 0x88E2_41B7_85F4_CFF7;
 pub const MIN_PART_SIZE: usize = 5 * 1024 * 1024;
 
-/// A stream's contiguous range covered by an object being written. Reported to the
-/// metadata plane at commit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectStreamRange {
-    pub stream_id: u64,
-    pub epoch: u64,
-    pub start_offset: u64,
-    pub end_offset: u64,
-    pub size: u64,
-}
-
 /// One sealed data block awaiting upload.
 struct DataBlock {
     encoded: Bytes,
     stream_id: u64,
-    epoch: u64,
     start_offset: u64,
     end_offset: u64,
     record_count: u32,
@@ -49,7 +37,6 @@ impl DataBlock {
         Self {
             encoded,
             stream_id,
-            epoch: records[0].epoch(),
             start_offset: records[0].base_offset(),
             end_offset: records[records.len() - 1].last_offset(),
             record_count: records.len() as u32,
@@ -245,28 +232,6 @@ impl ObjectWriter {
         Ok(self.object_size)
     }
 
-    /// Stream ranges covered by everything written. Consecutive blocks of
-    /// the same stream merge into one range.
-    pub fn stream_ranges(&self) -> Vec<ObjectStreamRange> {
-        let mut ranges: Vec<ObjectStreamRange> = Vec::new();
-        for block in &self.completed_blocks {
-            match ranges.last_mut() {
-                Some(last) if last.stream_id == block.stream_id => {
-                    last.end_offset = block.end_offset;
-                    last.size += block.size() as u64;
-                }
-                _ => ranges.push(ObjectStreamRange {
-                    stream_id: block.stream_id,
-                    epoch: block.epoch,
-                    start_offset: block.start_offset,
-                    end_offset: block.end_offset,
-                    size: block.size() as u64,
-                }),
-            }
-        }
-        ranges
-    }
-
     /// Index entries of all completed blocks (needed by composite-object writers and
     /// compaction). Positions match what `close` writes.
     pub fn block_indexes(&self) -> Vec<DataBlockIndex> {
@@ -438,27 +403,6 @@ mod tests {
                 case["size"].as_u64().unwrap(),
                 "manifest size mismatch: {name}"
             );
-
-            // Stream ranges must match what Java reported for the same input.
-            let expected: Vec<(u64, u64, u64, u64)> = case["stream_ranges"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|r| {
-                    (
-                        r["stream_id"].as_u64().unwrap(),
-                        r["epoch"].as_u64().unwrap(),
-                        r["start_offset"].as_u64().unwrap(),
-                        r["end_offset"].as_u64().unwrap(),
-                    )
-                })
-                .collect();
-            let actual: Vec<(u64, u64, u64, u64)> = writer
-                .stream_ranges()
-                .iter()
-                .map(|r| (r.stream_id, r.epoch, r.start_offset, r.end_offset))
-                .collect();
-            assert_eq!(actual, expected, "stream ranges mismatch: {name}");
         }
     }
 }

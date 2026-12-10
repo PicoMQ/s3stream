@@ -475,7 +475,7 @@ mod tests {
 
     use s3stream_object::{
         MemoryObjectStorage, ObjectAttributes, ObjectStorage, ObjectWriter, S3ObjectMetadata,
-        S3ObjectType, WriteOptions, gen_object_key,
+        WriteOptions, gen_object_key,
     };
 
     async fn write_object(
@@ -500,12 +500,8 @@ mod tests {
         let size = writer.close().await.unwrap();
         S3ObjectMetadata {
             object_id,
-            object_type: S3ObjectType::StreamSet,
-            offset_ranges: vec![],
             object_size: size,
             attributes: ObjectAttributes::new(0, false, false),
-            committed_timestamp_ms: 0,
-            data_timestamp_ms: 0,
         }
     }
 

@@ -8,8 +8,8 @@
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::codec::{
-    BASE_OFFSET_POS, EPOCH_POS, HEADER_SIZE, LAST_OFFSET_DELTA_POS, MAGIC_POS, MAGIC_V0,
-    PAYLOAD_LENGTH_POS, PAYLOAD_POS, STREAM_ID_POS,
+    BASE_OFFSET_POS, HEADER_SIZE, LAST_OFFSET_DELTA_POS, MAGIC_POS, MAGIC_V0, PAYLOAD_LENGTH_POS,
+    PAYLOAD_POS, SHARD_ID_POS, STREAM_ID_POS,
 };
 use crate::error::CodecError;
 
@@ -41,11 +41,17 @@ fn read_i32(buf: &[u8], pos: usize) -> i32 {
 
 impl StreamRecordBatch {
     /// Encode a new record batch from parts.
-    pub fn new(stream_id: u64, epoch: u64, base_offset: u64, count: i32, payload: Bytes) -> Self {
+    pub fn new(
+        stream_id: u64,
+        shard_id: u64,
+        base_offset: u64,
+        count: i32,
+        payload: Bytes,
+    ) -> Self {
         let mut buf = BytesMut::with_capacity(HEADER_SIZE + payload.len());
         buf.put_u8(MAGIC_V0);
         buf.put_u64(stream_id);
-        buf.put_u64(epoch);
+        buf.put_u64(shard_id);
         buf.put_u64(base_offset);
         buf.put_i32(count);
         buf.put_u32(payload.len() as u32);
@@ -106,8 +112,8 @@ impl StreamRecordBatch {
         read_u64(&self.encoded, STREAM_ID_POS)
     }
 
-    pub fn epoch(&self) -> u64 {
-        read_u64(&self.encoded, EPOCH_POS)
+    pub fn shard_id(&self) -> u64 {
+        read_u64(&self.encoded, SHARD_ID_POS)
     }
 
     pub fn base_offset(&self) -> u64 {
@@ -156,7 +162,7 @@ impl std::fmt::Debug for StreamRecordBatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamRecordBatch")
             .field("stream_id", &self.stream_id())
-            .field("epoch", &self.epoch())
+            .field("shard_id", &self.shard_id())
             .field("base_offset", &self.base_offset())
             .field("count", &self.count())
             .field("size", &self.size())
@@ -184,7 +190,7 @@ mod tests {
         let payload = Bytes::from_static(b"hello stream");
         let batch = StreamRecordBatch::new(42, 7, 1000, 3, payload.clone());
         assert_eq!(batch.stream_id(), 42);
-        assert_eq!(batch.epoch(), 7);
+        assert_eq!(batch.shard_id(), 7);
         assert_eq!(batch.base_offset(), 1000);
         assert_eq!(batch.count(), 3);
         assert_eq!(batch.last_offset(), 1003);
@@ -251,20 +257,20 @@ mod tests {
             let name = case["name"].as_str().unwrap();
             let golden = Bytes::from(std::fs::read(dir.join(format!("{name}.bin"))).unwrap());
             let stream_id = case["stream_id"].as_u64().unwrap();
-            let epoch = case["epoch"].as_u64().unwrap();
+            let shard_id = case["epoch"].as_u64().unwrap();
             let base_offset = case["base_offset"].as_u64().unwrap();
             let count = case["count"].as_i64().unwrap() as i32;
             let payload = Bytes::from(hex::decode(case["payload_hex"].as_str().unwrap()).unwrap());
 
             let batch =
-                StreamRecordBatch::new(stream_id, epoch, base_offset, count, payload.clone());
+                StreamRecordBatch::new(stream_id, shard_id, base_offset, count, payload.clone());
             assert_eq!(batch.encoded(), golden, "encode mismatch: {name}");
 
             let mut buf = golden.clone();
             let parsed = StreamRecordBatch::parse(&mut buf).unwrap();
             assert!(buf.is_empty(), "parse did not consume all of {name}");
             assert_eq!(parsed.stream_id(), stream_id, "{name}");
-            assert_eq!(parsed.epoch(), epoch, "{name}");
+            assert_eq!(parsed.shard_id(), shard_id, "{name}");
             assert_eq!(parsed.base_offset(), base_offset, "{name}");
             assert_eq!(parsed.count(), count, "{name}");
             assert_eq!(parsed.payload(), payload, "{name}");
@@ -285,18 +291,18 @@ mod tests {
         #[test]
         fn prop_round_trip(
             stream_id in any::<u64>(),
-            epoch in any::<u64>(),
+            shard_id in any::<u64>(),
             base_offset in 0u64..=i64::MAX as u64,
             count in any::<i32>(),
             payload in proptest::collection::vec(any::<u8>(), 0..1024),
         ) {
             let payload = Bytes::from(payload);
-            let batch = StreamRecordBatch::new(stream_id, epoch, base_offset, count, payload.clone());
+            let batch = StreamRecordBatch::new(stream_id, shard_id, base_offset, count, payload.clone());
             let mut buf = batch.encoded();
             let parsed = StreamRecordBatch::parse(&mut buf).unwrap();
             prop_assert!(buf.is_empty());
             prop_assert_eq!(parsed.stream_id(), stream_id);
-            prop_assert_eq!(parsed.epoch(), epoch);
+            prop_assert_eq!(parsed.shard_id(), shard_id);
             prop_assert_eq!(parsed.base_offset(), base_offset);
             prop_assert_eq!(parsed.count(), count);
             prop_assert_eq!(parsed.payload(), payload);

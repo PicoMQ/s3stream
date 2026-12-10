@@ -1,20 +1,18 @@
-//! The delta-WAL upload task: sealed LogCache block -> objects -> atomic commit.
-//!
-//! Specification: `specification/upload-protocol.md` (upload task state machine).
+//! The upload of a sealed LogCache block: an object for each shard, each
+//! added to its shard's manifest.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use s3stream_codec::StreamRecordBatch;
-use s3stream_object::{
-    NOOP_OBJECT_ID, ObjectAttributes, ObjectStorage, ObjectStreamRange, ObjectWriter, WriteOptions,
-};
+use s3stream_object::{ObjectAttributes, ObjectStorage, ObjectWriter, WriteOptions};
 
 use crate::api::StreamError;
-use crate::manager::{CommitStreamSetObjectRequest, ObjectManager, StreamObject};
+use crate::shard::{Manifest, Shards, Written};
 use crate::storage::s3_storage::S3StorageConfig;
 
+const LEASE_MS: u64 = 60 * 60 * 1000;
 const CREDIT: Duration = Duration::from_millis(100);
 
 /// Async token-bucket rate limiter, permits = bytes.
@@ -74,60 +72,56 @@ impl AsyncRateLimiter {
     }
 }
 
-/// One upload of a sealed block. State machine: `prepare -> upload -> commit`.
-/// Each phase awaitable exactly once, in order.
+/// One upload of a sealed block: an object for each shard with records in it.
 ///
-/// - If the block holds exactly one stream, everything goes into a stream object
-///   (builder special case).
-/// - Otherwise streams with >= `stream_split_size` bytes split into their own stream
-///   objects. The rest write into one stream set object.
-/// - Object ids are assigned deterministically: the stream set object (if any) takes
-///   the first prepared id, then split streams in ascending stream-id order.
+/// `prepare`, `upload` and `commit` run once each, in that order. Within an
+/// object, streams are written in id order.
 pub struct UploadWalTask {
-    stream_set_object_map: BTreeMap<u64, Vec<StreamRecordBatch>>,
-    stream_object_map: BTreeMap<u64, Vec<StreamRecordBatch>>,
+    shards: BTreeMap<u64, BTreeMap<u64, Vec<StreamRecordBatch>>>,
     object_block_size: usize,
     object_part_size: usize,
     limiter: Arc<AsyncRateLimiter>,
-    prepared_object_id: Option<u64>,
-    commit_request: Option<CommitStreamSetObjectRequest>,
+    oldest_ms: i64,
+    newest_ms: i64,
+    first_object_id: Option<u64>,
+    written: Vec<(u64, Written)>,
 }
 
 impl UploadWalTask {
-    /// Plan the upload from a sealed block's records, including the
-    /// single-stream special case.
+    /// Plans the upload of a sealed block's records, given by stream. The
+    /// records were written between `oldest_ms` and `newest_ms`.
     pub fn plan(
         config: &S3StorageConfig,
         records: BTreeMap<u64, Vec<StreamRecordBatch>>,
         rate: f64,
+        oldest_ms: i64,
+        newest_ms: i64,
     ) -> Self {
-        let mut stream_set_object_map = BTreeMap::new();
-        let mut stream_object_map = BTreeMap::new();
-        if records.len() == 1 {
-            // When only one stream is present, write only stream data.
-            stream_object_map = records;
-        } else {
-            for (stream_id, stream_records) in records {
-                if stream_size(&stream_records) >= config.stream_split_size {
-                    stream_object_map.insert(stream_id, stream_records);
-                } else {
-                    stream_set_object_map.insert(stream_id, stream_records);
-                }
-            }
+        let mut shards: BTreeMap<u64, BTreeMap<u64, Vec<StreamRecordBatch>>> = BTreeMap::new();
+        for (stream_id, stream_records) in records {
+            let Some(first) = stream_records.first() else {
+                continue;
+            };
+            shards
+                .entry(first.shard_id())
+                .or_default()
+                .insert(stream_id, stream_records);
         }
+
         Self {
-            stream_set_object_map,
-            stream_object_map,
+            shards,
             object_block_size: config.object_block_size,
             object_part_size: config.object_part_size,
             limiter: Arc::new(AsyncRateLimiter::new(rate)),
-            prepared_object_id: None,
-            commit_request: None,
+            oldest_ms,
+            newest_ms,
+            first_object_id: None,
+            written: Vec::new(),
         }
     }
 
     pub fn object_count(&self) -> usize {
-        self.stream_object_map.len() + usize::from(!self.stream_set_object_map.is_empty())
+        self.shards.len()
     }
 
     /// Bypass the rate limit so the task finishes as fast as possible.
@@ -141,122 +135,84 @@ impl UploadWalTask {
         Arc::clone(&self.limiter)
     }
 
-    pub async fn prepare(&mut self, object_manager: &dyn ObjectManager) -> Result<(), StreamError> {
-        let object_id = object_manager
-            .prepare_object(self.object_count(), 60 * 60 * 1000)
-            .await?;
-        self.prepared_object_id = Some(object_id);
+    pub async fn prepare(&mut self, manifest: &dyn Manifest) -> Result<(), StreamError> {
+        if self.shards.is_empty() {
+            return Ok(());
+        }
+        let count = u64::try_from(self.shards.len()).expect("shard count fits u64");
+        self.first_object_id = Some(manifest.lease(count, LEASE_MS).await?);
         Ok(())
     }
 
-    /// Write all objects (stream set + splits) via ObjectWriter.
-    ///
-    /// Split stream objects upload
-    /// concurrently. The stream set object writes its streams in id order.
+    /// Writes the objects, one for each shard, at the same time. Object ids
+    /// go to shards in ascending shard id order.
     pub async fn upload(
         &mut self,
         object_storage: Arc<dyn ObjectStorage>,
     ) -> Result<(), StreamError> {
-        let mut object_id = self.prepared_object_id.expect("prepare before upload");
-        let mut request = CommitStreamSetObjectRequest::default();
-
-        let stream_set_object_id = if self.stream_set_object_map.is_empty() {
-            NOOP_OBJECT_ID
-        } else {
-            let id = object_id;
-            object_id += 1;
-            id
-        };
-
-        // Split stream objects, concurrent (ids in ascending stream-id order).
-        let mut stream_object_futures = Vec::new();
-        for (stream_id, stream_records) in &self.stream_object_map {
-            let id = object_id;
-            object_id += 1;
-            stream_object_futures.push(write_stream_object(
-                Arc::clone(&object_storage),
-                Arc::clone(&self.limiter),
-                id,
-                *stream_id,
-                stream_records.clone(),
-                self.object_block_size,
-                self.object_part_size,
-            ));
+        if self.shards.is_empty() {
+            return Ok(());
         }
-        let stream_set_records = &self.stream_set_object_map;
-        let sso_future = async {
-            if stream_set_object_id == NOOP_OBJECT_ID {
-                return Ok::<Option<(u64, u32, Vec<ObjectStreamRange>)>, StreamError>(None);
-            }
-            let mut writer = ObjectWriter::open(
-                stream_set_object_id,
-                &*object_storage,
-                self.object_block_size,
-                self.object_part_size,
-                WriteOptions::default(),
-            )
-            .await?;
-            let mut ranges = Vec::new();
-            for (stream_id, records) in stream_set_records {
-                let size = stream_size(records);
-                self.limiter.acquire(size as usize).await;
-                ranges.push(ObjectStreamRange {
-                    stream_id: *stream_id,
-                    epoch: u64::MAX,
-                    start_offset: records[0].base_offset(),
-                    end_offset: records.last().unwrap().last_offset(),
-                    size,
+        let first_object_id = self.first_object_id.expect("prepare before upload");
+        let limiter = &self.limiter;
+        let block_size = self.object_block_size;
+        let part_size = self.object_part_size;
+        let (oldest_ms, newest_ms) = (self.oldest_ms, self.newest_ms);
+        let writes =
+            self.shards
+                .iter()
+                .zip(first_object_id..)
+                .map(|((shard_id, streams), object_id)| {
+                    let object_storage = Arc::clone(&object_storage);
+                    async move {
+                        let (size, attributes) = write_object(
+                            object_storage,
+                            limiter,
+                            object_id,
+                            streams,
+                            block_size,
+                            part_size,
+                        )
+                        .await?;
+                        let written = Written {
+                            object_id,
+                            size,
+                            attributes,
+                            oldest_ms,
+                            newest_ms,
+                        };
+                        Ok::<(u64, Written), StreamError>((*shard_id, written))
+                    }
                 });
-                writer.write(*stream_id, records).await?;
-            }
-            writer.close().await?;
-            let attributes = ObjectAttributes::new(writer.bucket_id(), false, false).0;
-            Ok(Some((writer.size(), attributes, ranges)))
-        };
 
-        let (stream_objects, sso) = futures::future::try_join(
-            futures::future::try_join_all(stream_object_futures),
-            sso_future,
-        )
-        .await?;
+        let written = futures::future::try_join_all(writes).await?;
+        self.written = written;
+        Ok(())
+    }
 
-        request.stream_objects = stream_objects;
-        request.object_id = stream_set_object_id;
-        if let Some((size, attributes, ranges)) = sso {
-            request.object_size = size;
-            request.attributes = attributes;
-            request.stream_ranges = ranges;
+    /// Adds each object to its shard. A shard that is no longer served, or
+    /// whose epoch has moved on, fails the commit.
+    pub async fn commit(&mut self, shards: &Shards) -> Result<(), StreamError> {
+        for (shard_id, written) in &self.written {
+            shards.get(*shard_id)?.upload(written.clone()).await?;
         }
-        self.commit_request = Some(request);
         Ok(())
     }
 
-    /// Atomically commit everything to the metadata plane.
-    pub async fn commit(&mut self, object_manager: &dyn ObjectManager) -> Result<(), StreamError> {
-        let request = self.commit_request.clone().expect("upload before commit");
-        object_manager.commit_stream_set_object(request).await?;
-        Ok(())
-    }
-
-    /// The commit request this task will/did send (visible for tests).
-    pub fn commit_request(&self) -> &CommitStreamSetObjectRequest {
-        self.commit_request
-            .as_ref()
-            .expect("upload before commit_request")
+    /// What `upload` wrote, by shard.
+    pub fn written(&self) -> &[(u64, Written)] {
+        &self.written
     }
 }
 
-async fn write_stream_object(
+async fn write_object(
     object_storage: Arc<dyn ObjectStorage>,
-    limiter: Arc<AsyncRateLimiter>,
+    limiter: &AsyncRateLimiter,
     object_id: u64,
-    stream_id: u64,
-    records: Vec<StreamRecordBatch>,
+    streams: &BTreeMap<u64, Vec<StreamRecordBatch>>,
     block_size: usize,
     part_size: usize,
-) -> Result<StreamObject, StreamError> {
-    let size = stream_size(&records);
-    limiter.acquire(size as usize).await;
+) -> Result<(u64, ObjectAttributes), StreamError> {
     let mut writer = ObjectWriter::open(
         object_id,
         &*object_storage,
@@ -265,97 +221,127 @@ async fn write_stream_object(
         WriteOptions::default(),
     )
     .await?;
-    writer.write(stream_id, &records).await?;
-    let start_offset = records[0].base_offset();
-    let end_offset = records.last().unwrap().last_offset();
+    for (stream_id, records) in streams {
+        let size: usize = records.iter().map(|record| record.size()).sum();
+        limiter.acquire(size).await;
+        writer.write(*stream_id, records).await?;
+    }
     writer.close().await?;
-    Ok(StreamObject {
-        object_id,
-        object_size: writer.size(),
-        stream_id,
-        start_offset,
-        end_offset,
-        attributes: ObjectAttributes::new(writer.bucket_id(), false, false).0,
-    })
-}
 
-fn stream_size(records: &[StreamRecordBatch]) -> u64 {
-    records.iter().map(|r| r.size() as u64).sum()
+    let attributes = ObjectAttributes::new(writer.bucket_id(), false, false);
+    Ok((writer.size(), attributes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::MemoryMetadataManager;
+    use crate::shard::{MemoryManifest, Readers};
     use bytes::Bytes;
     use s3stream_object::MemoryObjectStorage;
 
-    fn record(stream_id: u64, base_offset: u64, size: usize) -> StreamRecordBatch {
-        StreamRecordBatch::new(stream_id, 0, base_offset, 1, Bytes::from(vec![7u8; size]))
+    fn record(stream_id: u64, shard_id: u64, base_offset: u64) -> StreamRecordBatch {
+        StreamRecordBatch::new(
+            stream_id,
+            shard_id,
+            base_offset,
+            1,
+            Bytes::from(vec![7u8; 16]),
+        )
     }
 
-    fn config() -> S3StorageConfig {
-        S3StorageConfig {
-            stream_split_size: 100,
-            ..S3StorageConfig::test_defaults()
+    fn block(records: Vec<StreamRecordBatch>) -> BTreeMap<u64, Vec<StreamRecordBatch>> {
+        let mut by_stream: BTreeMap<u64, Vec<StreamRecordBatch>> = BTreeMap::new();
+        for record in records {
+            by_stream
+                .entry(record.stream_id())
+                .or_default()
+                .push(record);
         }
+        by_stream
     }
 
-    /// Split rule: a stream over stream_split_size gets its own object. The rest land
-    /// in the stream set object. Ranges in the commit request are exact.
-    #[tokio::test]
-    async fn split_and_commit_request_shape() {
-        let mut records = BTreeMap::new();
-        records.insert(1, vec![record(1, 0, 200)]); // splits (>= 100)
-        records.insert(2, vec![record(2, 10, 10), record(2, 11, 10)]); // stream set
-        records.insert(3, vec![record(3, 5, 10)]); // stream set
+    fn task(records: Vec<StreamRecordBatch>) -> UploadWalTask {
+        let config = S3StorageConfig::test_defaults();
+        UploadWalTask::plan(&config, block(records), f64::INFINITY, 100, 200)
+    }
 
-        let mut task = UploadWalTask::plan(&config(), records, f64::INFINITY);
+    fn shards(manifest: &Arc<MemoryManifest>, storage: &Arc<MemoryObjectStorage>) -> Shards {
+        let storage: Arc<dyn ObjectStorage> = storage.clone();
+        Shards::new(
+            manifest.clone(),
+            Arc::new(Readers::new(storage, usize::MAX)),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_block_becomes_one_object_for_each_shard() {
+        let manifest = Arc::new(MemoryManifest::new());
+        let storage = Arc::new(MemoryObjectStorage::new(0));
+        let shards = shards(&manifest, &storage);
+        let one = shards.adopt(1, manifest.assign(1)).await.unwrap();
+        let two = shards.adopt(2, manifest.assign(2)).await.unwrap();
+
+        let mut task = task(vec![
+            record(10, 1, 0),
+            record(10, 1, 1),
+            record(11, 2, 0),
+            record(12, 1, 0),
+        ]);
         assert_eq!(task.object_count(), 2);
+        task.prepare(manifest.as_ref()).await.unwrap();
+        task.upload(storage.clone()).await.unwrap();
+        task.commit(&shards).await.unwrap();
 
-        let storage = Arc::new(MemoryObjectStorage::new(0));
-        let manager = MemoryMetadataManager::new();
-        task.prepare(&*manager).await.unwrap();
-        task.upload(storage.clone() as Arc<dyn ObjectStorage>)
-            .await
-            .unwrap();
+        assert_eq!(one.index().objects().len(), 1);
+        assert_eq!(two.index().objects().len(), 1);
+        assert_eq!(one.index().end(10).await.unwrap(), Some(2));
+        assert_eq!(one.index().end(12).await.unwrap(), Some(1));
+        assert_eq!(one.index().end(11).await.unwrap(), None);
+        assert_eq!(two.index().end(11).await.unwrap(), Some(1));
 
-        let request = task.commit_request();
-        assert_ne!(request.object_id, NOOP_OBJECT_ID);
-        assert_eq!(request.stream_ranges.len(), 2);
-        assert_eq!(request.stream_ranges[0].stream_id, 2);
-        assert_eq!(request.stream_ranges[0].start_offset, 10);
-        assert_eq!(request.stream_ranges[0].end_offset, 12);
-        assert_eq!(request.stream_ranges[1].stream_id, 3);
-        assert_eq!(request.stream_objects.len(), 1);
-        let so = &request.stream_objects[0];
-        assert_eq!(so.stream_id, 1);
-        assert_eq!((so.start_offset, so.end_offset), (0, 1));
-        assert!(so.object_size > 0);
-        // Ids: sso gets the first prepared id, the split stream the next.
-        assert_eq!(so.object_id, request.object_id + 1);
-
-        task.commit(&*manager).await.unwrap();
+        let object = &one.index().objects()[0];
+        assert_eq!((object.oldest_ms, object.newest_ms), (100, 200));
     }
 
-    /// Single-stream special case: no stream set object at all.
     #[tokio::test]
-    async fn single_stream_writes_stream_object_only() {
-        let mut records = BTreeMap::new();
-        records.insert(9, vec![record(9, 0, 8)]); // tiny, but still splits
-        let mut task = UploadWalTask::plan(&config(), records, f64::INFINITY);
-        assert_eq!(task.object_count(), 1);
-
+    async fn a_shard_that_is_no_longer_served_fails_the_commit() {
+        let manifest = Arc::new(MemoryManifest::new());
         let storage = Arc::new(MemoryObjectStorage::new(0));
-        let manager = MemoryMetadataManager::new();
-        task.prepare(&*manager).await.unwrap();
-        task.upload(storage as Arc<dyn ObjectStorage>)
-            .await
-            .unwrap();
-        let request = task.commit_request();
-        assert_eq!(request.object_id, NOOP_OBJECT_ID);
-        assert_eq!(request.stream_objects.len(), 1);
-        assert!(request.stream_ranges.is_empty());
+        let shards = shards(&manifest, &storage);
+        shards.adopt(1, manifest.assign(1)).await.unwrap();
+
+        let mut released = task(vec![record(10, 1, 0)]);
+        released.prepare(manifest.as_ref()).await.unwrap();
+        released.upload(storage.clone()).await.unwrap();
+        shards.release(1);
+        assert!(matches!(
+            released.commit(&shards).await,
+            Err(StreamError::NotServed { shard_id: 1 })
+        ));
+
+        let old = shards.adopt(1, manifest.assign(1)).await.unwrap();
+        manifest.assign(1);
+        let mut fenced = task(vec![record(10, 1, 0)]);
+        fenced.prepare(manifest.as_ref()).await.unwrap();
+        fenced.upload(storage.clone()).await.unwrap();
+        assert!(matches!(
+            fenced.commit(&shards).await,
+            Err(StreamError::ShardFenced { shard_id: 1, .. })
+        ));
+        assert!(old.index().objects().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_block_uploads_nothing() {
+        let manifest = Arc::new(MemoryManifest::new());
+        let storage = Arc::new(MemoryObjectStorage::new(0));
+        let shards = shards(&manifest, &storage);
+
+        let mut task = task(Vec::new());
+        task.prepare(manifest.as_ref()).await.unwrap();
+        task.upload(storage.clone()).await.unwrap();
+        task.commit(&shards).await.unwrap();
+        assert!(task.written().is_empty());
     }
 
     /// The rate limiter delays acquisition. Burst releases it.
