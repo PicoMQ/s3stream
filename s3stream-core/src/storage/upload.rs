@@ -15,11 +15,17 @@ use crate::api::StreamError;
 use crate::manager::{CommitStreamSetObjectRequest, ObjectManager, StreamObject};
 use crate::storage::s3_storage::S3StorageConfig;
 
+const CREDIT: Duration = Duration::from_millis(100);
+
 /// Async token-bucket rate limiter, permits = bytes.
 ///
 /// An acquire reserves capacity and waits out earlier reservations. The cost
 /// of the current acquire is charged to *future* acquirers. `burst` lifts
 /// the limit for the rest of the task's life.
+///
+/// Time a caller was late by is kept as credit, up to `CREDIT`, so a timer
+/// that wakes late does not lower the rate: many small acquires take the
+/// time their bytes cost, not one timer tick each.
 pub struct AsyncRateLimiter {
     state: std::sync::Mutex<LimiterState>,
 }
@@ -49,9 +55,13 @@ impl AsyncRateLimiter {
                 return;
             }
             let now = Instant::now();
-            let start = state.next_free.max(now);
+            let earliest = now.checked_sub(CREDIT).unwrap_or(now);
+            let start = state.next_free.max(earliest);
             let cost = Duration::from_secs_f64(size as f64 / state.rate);
             state.next_free = start + cost;
+            if start <= now {
+                return;
+            }
             start
         };
         tokio::time::sleep_until(tokio::time::Instant::from_std(wait_until)).await;
@@ -361,5 +371,17 @@ mod tests {
         let before = tokio::time::Instant::now();
         limiter.acquire(1_000_000).await;
         assert!(before.elapsed() < Duration::from_millis(10));
+    }
+
+    #[tokio::test]
+    async fn many_small_acquires_take_the_time_their_bytes_cost() {
+        let limiter = AsyncRateLimiter::new(10_000_000.0);
+        let start = Instant::now();
+        for _ in 0..10_000 {
+            limiter.acquire(100).await;
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(80), "took {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(300), "took {elapsed:?}");
     }
 }
