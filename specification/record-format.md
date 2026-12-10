@@ -15,7 +15,7 @@ All integers are **big-endian** (Netty `ByteBuf` default).
 | --- | --- | --- | --- |
 | 0 | 1 | magic | `0x22` (`MAGIC_V0`) |
 | 1 | 8 | streamId | i64 |
-| 9 | 8 | epoch | i64, stream epoch at append time |
+| 9 | 8 | shard | i64, the shard the stream belongs to |
 | 17 | 8 | baseOffset | i64, first logical offset in the batch |
 | 25 | 4 | lastOffsetDelta (count) | i32; see link records below |
 | 29 | 4 | payloadLength | i32, byte length of payload |

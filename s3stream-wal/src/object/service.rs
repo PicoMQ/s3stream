@@ -143,7 +143,7 @@ impl WalReader {
                 let consumed = (before - buf.len()) as u64;
                 let is_trigger_trim_record = batch.count() == 0
                     && batch.stream_id() == TRIM_RECORD_SENTINEL
-                    && batch.epoch() == TRIM_RECORD_SENTINEL;
+                    && batch.shard_id() == TRIM_RECORD_SENTINEL;
                 if !is_trigger_trim_record {
                     batches.push(batch);
                 }

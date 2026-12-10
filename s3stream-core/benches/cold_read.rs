@@ -2,7 +2,6 @@
 //! in-memory object storage. Measures the cache machinery, index walking, and record
 //! decode with storage latency removed. See the README's perf table.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -10,22 +9,20 @@ use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_mai
 use s3stream_codec::StreamRecordBatch;
 use s3stream_core::cache::block_cache::S3BlockCache;
 use s3stream_core::cache::blockcache::StreamReaders;
-use s3stream_core::manager::{
-    CommitStreamSetObjectRequest, ObjectManager, StreamManager, StreamObject,
-};
-use s3stream_core::memory::MemoryMetadataManager;
+use s3stream_core::shard::{MemoryManifest, Readers, Shard, Shards, Written};
 use s3stream_object::{
-    MemoryObjectStorage, NOOP_OBJECT_ID, ObjectStorage, ObjectWriter, WriteOptions,
+    MemoryObjectStorage, ObjectAttributes, ObjectStorage, ObjectWriter, WriteOptions,
 };
 
 const RECORD_PAYLOAD: usize = 1024;
 const RECORDS_PER_OBJECT: u64 = 1024;
 const OBJECTS: u64 = 8;
 const TOTAL_RECORDS: u64 = RECORDS_PER_OBJECT * OBJECTS;
+const SHARD: u64 = 1;
+const STREAM: u64 = 7;
 
 struct Env {
-    manager: Arc<MemoryMetadataManager>,
-    storage: Arc<MemoryObjectStorage>,
+    shard: Arc<Shard>,
     stream_id: u64,
     runtime: tokio::runtime::Runtime,
 }
@@ -36,20 +33,25 @@ fn setup() -> Env {
         .enable_all()
         .build()
         .unwrap();
-    let manager = MemoryMetadataManager::new();
+    let manifest = Arc::new(MemoryManifest::new());
     let storage = Arc::new(MemoryObjectStorage::new(0));
-    let stream_id = runtime.block_on(async {
-        let stream_id = manager.create_stream(HashMap::new()).await.unwrap();
-        manager
-            .open_stream(stream_id, 1, HashMap::new())
-            .await
-            .unwrap();
+    let stream_id = STREAM;
+    let shard = runtime.block_on(async {
+        let shared: Arc<dyn ObjectStorage> = storage.clone();
+        let shards = Shards::new(manifest.clone(), Arc::new(Readers::new(shared, usize::MAX)));
+        let shard = shards.adopt(SHARD, manifest.assign(SHARD)).await.unwrap();
         for object_index in 0..OBJECTS {
             let object_id = object_index + 1;
             let start = object_index * RECORDS_PER_OBJECT;
             let records: Vec<StreamRecordBatch> = (start..start + RECORDS_PER_OBJECT)
                 .map(|o| {
-                    StreamRecordBatch::new(stream_id, 1, o, 1, vec![o as u8; RECORD_PAYLOAD].into())
+                    StreamRecordBatch::new(
+                        stream_id,
+                        SHARD,
+                        o,
+                        1,
+                        vec![o as u8; RECORD_PAYLOAD].into(),
+                    )
                 })
                 .collect();
             // 1 MiB blocks like ObjectWriter defaults in production configs.
@@ -64,27 +66,21 @@ fn setup() -> Env {
             .unwrap();
             writer.write(stream_id, &records).await.unwrap();
             let size = writer.close().await.unwrap();
-            manager
-                .commit_stream_set_object(CommitStreamSetObjectRequest {
-                    object_id: NOOP_OBJECT_ID,
-                    stream_objects: vec![StreamObject {
-                        object_id,
-                        object_size: size,
-                        stream_id,
-                        start_offset: start,
-                        end_offset: start + RECORDS_PER_OBJECT,
-                        attributes: 0,
-                    }],
-                    ..Default::default()
+            shard
+                .upload(Written {
+                    object_id,
+                    size,
+                    attributes: ObjectAttributes::default(),
+                    oldest_ms: 0,
+                    newest_ms: 0,
                 })
                 .await
                 .unwrap();
         }
-        stream_id
+        shard
     });
     Env {
-        manager,
-        storage,
+        shard,
         stream_id,
         runtime,
     }
@@ -92,12 +88,7 @@ fn setup() -> Env {
 
 fn readers(env: &Env) -> Arc<StreamReaders> {
     let _guard = env.runtime.enter();
-    StreamReaders::new(
-        256 << 20,
-        env.manager.clone() as Arc<dyn ObjectManager>,
-        env.storage.clone() as Arc<dyn ObjectStorage>,
-        4,
-    )
+    StreamReaders::new(256 << 20, 4)
 }
 
 fn bench_cold_read(c: &mut Criterion) {
@@ -114,7 +105,7 @@ fn bench_cold_read(c: &mut Criterion) {
                     let mut next = 0u64;
                     while next < TOTAL_RECORDS {
                         let read = readers
-                            .read(env.stream_id, next, TOTAL_RECORDS, 1 << 20)
+                            .read(&env.shard, env.stream_id, next, TOTAL_RECORDS, 1 << 20)
                             .await
                             .unwrap();
                         next = read.records.last().unwrap().last_offset();
@@ -133,7 +124,7 @@ fn bench_cold_read(c: &mut Criterion) {
                 let mut next = 0u64;
                 while next < TOTAL_RECORDS {
                     let read = warm_readers
-                        .read(env.stream_id, next, TOTAL_RECORDS, 1 << 20)
+                        .read(&env.shard, env.stream_id, next, TOTAL_RECORDS, 1 << 20)
                         .await
                         .unwrap();
                     next = read.records.last().unwrap().last_offset();

@@ -224,7 +224,7 @@ pub fn decode_data_block(block: &Bytes) -> Result<Vec<StreamRecordBatch>, Object
 mod tests {
     use super::*;
     use crate::memory::MemoryObjectStorage;
-    use crate::metadata::{NOOP_OFFSET, ObjectAttributes, S3ObjectType, gen_object_key};
+    use crate::metadata::{NOOP_OFFSET, ObjectAttributes, gen_object_key};
     use crate::storage::{ObjectStorage, WriteOptions};
     use crate::writer::ObjectWriter;
 
@@ -235,12 +235,8 @@ mod tests {
     fn object_metadata(object_id: u64, object_size: u64) -> S3ObjectMetadata {
         S3ObjectMetadata {
             object_id,
-            object_type: S3ObjectType::StreamSet,
-            offset_ranges: vec![],
             object_size,
             attributes: ObjectAttributes::new(0, false, false),
-            committed_timestamp_ms: 0,
-            data_timestamp_ms: 0,
         }
     }
 
@@ -326,7 +322,7 @@ mod tests {
                 for r in records {
                     actual.push((
                         r.stream_id(),
-                        r.epoch(),
+                        r.shard_id(),
                         r.base_offset(),
                         r.count() as i64,
                         r.payload().to_vec(),

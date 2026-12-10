@@ -8,7 +8,6 @@
 //! `ObjectStorage` trait here and never on `object_store` directly, so test backends
 //! (in-memory, fault-injecting, deterministic-simulation) are swappable everywhere.
 
-pub mod composite;
 pub mod error;
 pub mod index;
 pub mod memory;
@@ -21,14 +20,11 @@ pub mod writer;
 pub use error::ObjectError;
 pub use index::{BLOCK_INDEX_SIZE, DataBlockIndex, FindIndexResult, IndexBlock};
 pub use memory::MemoryObjectStorage;
-pub use metadata::{
-    NOOP_OBJECT_ID, NOOP_OFFSET, ObjectAttributes, S3ObjectMetadata, S3ObjectType,
-    StreamOffsetRange, gen_index_key, gen_index_key_in, gen_object_key,
-};
+pub use metadata::{NOOP_OFFSET, ObjectAttributes, S3ObjectMetadata, gen_object_key};
 pub use reader::{ObjectReader, decode_data_block};
 pub use retry::{RetryConfig, RetryingObjectStorage};
 pub use storage::{
     IdUri, MultipartWriter, ObjectInfo, ObjectPath, ObjectStorage, ObjectStoreAdapter, ReadOptions,
     ThrottleStrategy, WriteOptions, WriteResult,
 };
-pub use writer::{FOOTER_MAGIC, FOOTER_SIZE, ObjectStreamRange, ObjectWriter};
+pub use writer::{FOOTER_MAGIC, FOOTER_SIZE, ObjectWriter};

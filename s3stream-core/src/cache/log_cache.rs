@@ -20,7 +20,6 @@ use s3stream_wal::RecordOffset;
 pub const MATCH_ALL_STREAMS: u64 = u64::MAX;
 const MAX_BLOCKS_COUNT: usize = 64;
 const MERGE_BLOCK_THRESHOLD: usize = 8;
-pub const DEFAULT_MAX_BLOCK_STREAM_COUNT: usize = 10_000;
 
 static BLOCK_ID_ALLOC: AtomicU64 = AtomicU64::new(0);
 
@@ -149,43 +148,27 @@ impl StreamCache {
 pub struct LogCacheBlock {
     block_id: u64,
     max_size: u64,
-    max_stream_count: usize,
     inner: Mutex<BlockInner>,
     size: AtomicU64,
     overflow: AtomicBool,
     free: AtomicBool,
 }
 
-/// Offset range of one stream inside a cache block, reported to free listeners.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamRangeBound {
-    pub stream_id: u64,
-    pub start_offset: u64,
-    pub end_offset: u64,
-}
-
-/// Per-block callback when the block's memory is physically released.
-/// Listeners see the bounds of every stream in the released block.
-pub type FreeListener = Arc<dyn Fn(&[StreamRangeBound]) + Send + Sync>;
-
 struct BlockInner {
     map: HashMap<u64, StreamCache>,
     first_record: Option<std::time::Instant>,
     last_record_offset: Option<RecordOffset>,
-    free_listeners: Vec<FreeListener>,
 }
 
 impl LogCacheBlock {
-    pub fn new(max_size: u64, max_stream_count: usize) -> Self {
+    pub fn new(max_size: u64) -> Self {
         Self {
             block_id: BLOCK_ID_ALLOC.fetch_add(1, Ordering::Relaxed),
             max_size,
-            max_stream_count,
             inner: Mutex::new(BlockInner {
                 map: HashMap::new(),
                 first_record: None,
                 last_record_offset: None,
-                free_listeners: Vec::new(),
             }),
             size: AtomicU64::new(0),
             overflow: AtomicBool::new(false),
@@ -204,9 +187,7 @@ impl LogCacheBlock {
     }
 
     pub fn is_full(&self) -> bool {
-        self.overflow.load(Ordering::Relaxed)
-            || self.size.load(Ordering::Relaxed) >= self.max_size
-            || self.inner.lock().expect("block poisoned").map.len() >= self.max_stream_count
+        self.overflow.load(Ordering::Relaxed) || self.size.load(Ordering::Relaxed) >= self.max_size
     }
 
     pub fn put(&self, record: StreamRecordBatch) -> bool {
@@ -303,48 +284,12 @@ impl LogCacheBlock {
             .contains_key(&stream_id)
     }
 
-    /// Snapshot-read `put` attaches
-    /// `LogCacheBlockFreeListener` on the archived block before `markFree`.
-    pub fn add_free_listener(&self, listener: FreeListener) {
-        self.inner
-            .lock()
-            .expect("block poisoned")
-            .free_listeners
-            .push(listener);
-    }
-
-    /// Collect bounds, free records, then notify listeners, in that order:
-    /// 1. collect one `(stream, start, end)` bound per stream
-    /// 2. free the records and clear the map
-    /// 3. notify the free listeners
-    ///
-    /// `try_real_free` fires the cache-level listener inline. Listeners see
-    /// the bounds of the released block.
-    fn free_and_notify(&self) {
-        let (bounds, listeners) = {
-            let mut inner = self.inner.lock().expect("block poisoned");
-            let bounds: Vec<StreamRangeBound> = inner
-                .map
-                .iter()
-                .filter_map(|(stream_id, cache)| {
-                    let (start_offset, end_offset) = cache.range()?;
-                    Some(StreamRangeBound {
-                        stream_id: *stream_id,
-                        start_offset,
-                        end_offset,
-                    })
-                })
-                .collect();
-            for cache in inner.map.values_mut() {
-                cache.free();
-            }
-            inner.map.clear();
-            let listeners = std::mem::take(&mut inner.free_listeners);
-            (bounds, listeners)
-        };
-        for listener in listeners {
-            listener(&bounds);
+    fn free(&self) {
+        let mut inner = self.inner.lock().expect("block poisoned");
+        for cache in inner.map.values_mut() {
+            cache.free();
         }
+        inner.map.clear();
     }
 
     fn free_stream(&self, stream_id: u64) -> u64 {
@@ -356,17 +301,12 @@ impl LogCacheBlock {
     }
 }
 
-/// Callback invoked when a block's memory is physically released.
-pub type BlockFreeListener = Arc<dyn Fn(&LogCacheBlock) + Send + Sync>;
-
 /// The delta-WAL cache.
 pub struct LogCache {
     capacity: u64,
     cache_block_max_size: u64,
-    max_cache_block_stream_count: usize,
     size: AtomicU64,
     state: RwLock<CacheState>,
-    block_free_listener: Option<BlockFreeListener>,
 }
 
 struct CacheState {
@@ -383,39 +323,15 @@ impl CacheState {
 }
 
 impl LogCache {
-    pub fn new(
-        capacity: u64,
-        cache_block_max_size: u64,
-        max_cache_block_stream_count: usize,
-    ) -> Self {
-        Self::with_listener(
-            capacity,
-            cache_block_max_size,
-            max_cache_block_stream_count,
-            None,
-        )
-    }
-
-    pub fn with_listener(
-        capacity: u64,
-        cache_block_max_size: u64,
-        max_cache_block_stream_count: usize,
-        block_free_listener: Option<BlockFreeListener>,
-    ) -> Self {
-        let active = Arc::new(LogCacheBlock::new(
-            cache_block_max_size,
-            max_cache_block_stream_count,
-        ));
+    pub fn new(capacity: u64, cache_block_max_size: u64) -> Self {
         Self {
             capacity,
             cache_block_max_size,
-            max_cache_block_stream_count,
             size: AtomicU64::new(0),
             state: RwLock::new(CacheState {
-                blocks: vec![active],
+                blocks: vec![Arc::new(LogCacheBlock::new(cache_block_max_size))],
                 last_record_offset: None,
             }),
-            block_free_listener,
         }
     }
 
@@ -511,12 +427,19 @@ impl LogCache {
         if let Some(offset) = state.last_record_offset {
             block.set_last_record_offset(offset);
         }
-        let active = Arc::new(LogCacheBlock::new(
-            self.cache_block_max_size,
-            self.max_cache_block_stream_count,
-        ));
+        let active = Arc::new(LogCacheBlock::new(self.cache_block_max_size));
         state.blocks.push(active);
         block
+    }
+
+    /// Whether the block being filled has records of the stream.
+    pub fn holds(&self, stream_id: u64) -> bool {
+        let state = self.state.read().expect("cache poisoned");
+        let active = state.active();
+        if stream_id == MATCH_ALL_STREAMS {
+            return active.size() > 0;
+        }
+        active.contains_stream(stream_id)
     }
 
     pub fn archive_current_block_if_contains(&self, stream_id: u64) -> Option<Arc<LogCacheBlock>> {
@@ -565,11 +488,7 @@ impl LogCache {
         }
         self.size.fetch_sub(free_size, Ordering::Relaxed);
         for block in removed {
-            if let Some(listener) = &self.block_free_listener {
-                listener(&block);
-            }
-            // `blockFreeListener.accept(b); b.free();`).
-            block.free_and_notify();
+            block.free();
         }
     }
 
@@ -595,7 +514,7 @@ impl LogCache {
                 merge_start_index += 1;
                 continue;
             }
-            let merged = Arc::new(LogCacheBlock::new(u64::MAX, DEFAULT_MAX_BLOCK_STREAM_COUNT));
+            let merged = Arc::new(LogCacheBlock::new(u64::MAX));
             Self::merge_block(&merged, &left);
             Self::merge_block(&merged, &right);
             merged.free.store(true, Ordering::Release);
@@ -698,7 +617,7 @@ mod tests {
     /// Documented get-intersect examples: cached [0,10] and [100,200].
     #[test]
     fn get_intersect_semantics_match_java() {
-        let cache = LogCache::new(1 << 30, 1 << 20, DEFAULT_MAX_BLOCK_STREAM_COUNT);
+        let cache = LogCache::new(1 << 30, 1 << 20);
         assert!(cache.put(record(1, 0, 10, 16))); // [0, 10)
         cache.archive_current_block();
         assert!(cache.put(record(1, 100, 100, 16))); // [100, 200)
@@ -725,7 +644,7 @@ mod tests {
     /// leading records themselves (same contract as block-granular reads).
     #[test]
     fn get_mid_batch_returns_covering_batch() {
-        let cache = LogCache::new(1 << 30, 1 << 20, DEFAULT_MAX_BLOCK_STREAM_COUNT);
+        let cache = LogCache::new(1 << 30, 1 << 20);
         assert!(cache.put(record(1, 0, 3, 16))); // [0, 3)
         assert!(cache.put(record(1, 3, 2, 16))); // [3, 5)
 
@@ -741,7 +660,7 @@ mod tests {
     /// Continuous ranges spanning blocks are served together.
     #[test]
     fn get_spans_blocks() {
-        let cache = LogCache::new(1 << 30, 1 << 20, DEFAULT_MAX_BLOCK_STREAM_COUNT);
+        let cache = LogCache::new(1 << 30, 1 << 20);
         assert!(cache.put(record(1, 0, 10, 16)));
         cache.archive_current_block();
         assert!(cache.put(record(1, 10, 10, 16)));
@@ -758,7 +677,7 @@ mod tests {
     /// Block put returns false when full. Overflow marks the block full.
     #[test]
     fn block_full_forces_archive() {
-        let cache = LogCache::new(1 << 30, 32, DEFAULT_MAX_BLOCK_STREAM_COUNT);
+        let cache = LogCache::new(1 << 30, 32);
         assert!(cache.put(record(1, 0, 1, 64))); // crosses the 32-byte block max
         assert!(!cache.put(record(1, 1, 1, 64))); // block now full
         let block = cache.archive_current_block();
@@ -766,48 +685,11 @@ mod tests {
         assert!(cache.put(record(1, 1, 1, 64))); // fresh active block accepts
     }
 
-    /// Per-block FreeListener fires with StreamRangeBound when the block is released.
-    #[test]
-    fn per_block_free_listener_reports_bounds() {
-        let seen: Arc<Mutex<Vec<StreamRangeBound>>> = Arc::new(Mutex::new(Vec::new()));
-        let listener: FreeListener = {
-            let seen = Arc::clone(&seen);
-            Arc::new(move |bounds: &[StreamRangeBound]| {
-                seen.lock()
-                    .expect("seen poisoned")
-                    .extend_from_slice(bounds);
-            })
-        };
-        let cache = LogCache::new(10, 1 << 20, DEFAULT_MAX_BLOCK_STREAM_COUNT);
-        assert!(cache.put(record(7, 10, 5, 64)));
-        let block = cache.archive_current_block();
-        block.add_free_listener(listener);
-        cache.mark_free(&block);
-        assert!(cache.put(record(8, 0, 1, 8)));
-        let bounds = seen.lock().expect("seen poisoned").clone();
-        assert_eq!(
-            bounds,
-            vec![StreamRangeBound {
-                stream_id: 7,
-                start_offset: 10,
-                end_offset: 15
-            }]
-        );
-    }
-
-    /// Freed blocks are physically released once over capacity, and the listener runs.
+    /// Freed blocks are physically released once over capacity.
     #[test]
     fn seal_and_free_lifecycle() {
-        let freed = Arc::new(AtomicU64::new(0));
-        let listener: BlockFreeListener = {
-            let freed = Arc::clone(&freed);
-            Arc::new(move |_block: &LogCacheBlock| {
-                freed.fetch_add(1, Ordering::SeqCst);
-            })
-        };
         // Tiny capacity: any content is over 90%.
-        let cache =
-            LogCache::with_listener(10, 1 << 20, DEFAULT_MAX_BLOCK_STREAM_COUNT, Some(listener));
+        let cache = LogCache::new(10, 1 << 20);
         assert!(cache.put(record(1, 0, 10, 64)));
         let block = cache.archive_current_block();
         let size_before = cache.size();
@@ -819,13 +701,13 @@ mod tests {
         cache.mark_free(&block);
         // Next put triggers try_real_free. The freed block is gone.
         assert!(cache.put(record(2, 0, 1, 8)));
-        assert_eq!(freed.load(Ordering::SeqCst), 1);
+        assert!(cache.size() < size_before);
         assert!(cache.get(1, 0, 10, usize::MAX).is_empty());
     }
 
     #[test]
     fn conditional_archive() {
-        let cache = LogCache::new(1 << 30, 1 << 20, DEFAULT_MAX_BLOCK_STREAM_COUNT);
+        let cache = LogCache::new(1 << 30, 1 << 20);
         assert!(cache.archive_current_block_if_contains(1).is_none());
         assert!(cache.put(record(1, 0, 1, 8)));
         assert!(cache.archive_current_block_if_contains(2).is_none());
@@ -848,7 +730,7 @@ mod tests {
     /// however long the block sat empty before.
     #[test]
     fn block_times_its_first_record() {
-        let block = LogCacheBlock::new(1 << 20, DEFAULT_MAX_BLOCK_STREAM_COUNT);
+        let block = LogCacheBlock::new(1 << 20);
         assert!(block.first_record().is_none());
         std::thread::sleep(std::time::Duration::from_millis(50));
         let before = std::time::Instant::now();
@@ -862,7 +744,7 @@ mod tests {
     /// The archived block carries the last confirmed record offset for WAL trimming.
     #[test]
     fn archived_block_carries_trim_offset() {
-        let cache = LogCache::new(1 << 30, 1 << 20, DEFAULT_MAX_BLOCK_STREAM_COUNT);
+        let cache = LogCache::new(1 << 30, 1 << 20);
         assert!(cache.put(record(1, 0, 1, 8)));
         let offset = RecordOffset {
             epoch: 1,

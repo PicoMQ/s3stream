@@ -23,24 +23,18 @@ pub struct Config {
     pub wal_upload_interval_ms: u64,
 
     pub block_cache_size: u64,
+    /// Bytes of object index blocks kept in memory, across all shards.
+    pub index_cache_size: u64,
 
-    pub stream_split_size: u64,
-    pub max_stream_num_per_stream_set_object: usize,
     pub object_block_size: usize,
     pub object_part_size: usize,
-
+    /// How often each served shard is compacted. Zero turns compaction off.
     pub compaction_interval_ms: u64,
-    pub compaction_bandwidth: u64,
 
     pub network_baseline_bandwidth: u64,
     /// Separate vs shared inbound/outbound token buckets.
     pub network_bandwidth_mode: NetworkBandwidthMode,
     pub refill_period_ms: u64,
-
-    /// Failover mode (this instance recovers foreign WALs).
-    pub failover_enable: bool,
-    /// Replica node serves tail reads for streams it does not own.
-    pub snapshot_read_enable: bool,
 }
 
 impl Default for Config {
@@ -55,17 +49,13 @@ impl Default for Config {
             wal_upload_threshold: 100 * 1024 * 1024,
             wal_upload_interval_ms: 0,
             block_cache_size: 100 * 1024 * 1024,
-            stream_split_size: 8 * 1024 * 1024,
-            max_stream_num_per_stream_set_object: 100_000,
+            index_cache_size: 64 * 1024 * 1024,
             object_block_size: 1024 * 1024,
             object_part_size: 16 * 1024 * 1024,
-            compaction_interval_ms: 20 * 60 * 1000,
-            compaction_bandwidth: 200 * 1024 * 1024,
+            compaction_interval_ms: 60 * 1000,
             network_baseline_bandwidth: 1024 * 1024 * 1024,
             network_bandwidth_mode: NetworkBandwidthMode::Separate,
             refill_period_ms: 10,
-            failover_enable: false,
-            snapshot_read_enable: false,
         }
     }
 }
