@@ -576,6 +576,7 @@ impl StorageInner {
                 capacity = self.log_cache.capacity(),
                 "[BACKOFF] log cache full"
             );
+            self.burst_inflight();
             return true;
         }
         // Place the record before returning, so callers that submitted in a
@@ -622,6 +623,7 @@ impl StorageInner {
             };
             if !self.try_acquire_permit() {
                 tracing::warn!("try drain backoff record fail, still backoff");
+                self.burst_inflight();
                 return;
             }
             let outcome = self.wal.submit(record);
@@ -821,7 +823,9 @@ impl StorageInner {
     /// never out of the cache without being inflight, which `force_upload`
     /// relies on to wait for every block holding its stream.
     fn submit_block_upload(self: &Arc<Self>, block: Arc<LogCacheBlock>, force: bool) -> Completion {
-        let elapsed_ms = block.created().elapsed().as_millis() as u64;
+        let elapsed_ms = block
+            .first_record()
+            .map_or(0, |at| at.elapsed().as_millis() as u64);
         let rate = if force || elapsed_ms <= 100 {
             f64::INFINITY
         } else {
@@ -851,10 +855,7 @@ impl StorageInner {
             let mut inflight = self.inflight_tasks.lock().expect("inflight poisoned");
             inflight.push(Arc::clone(&context));
             if force {
-                for ctx in inflight.iter() {
-                    ctx.force.store(true, Ordering::Relaxed);
-                    (ctx.burst)();
-                }
+                burst(&inflight);
             }
         }
         let _ = self.prepare_tx.send(Arc::clone(&context));
@@ -895,6 +896,12 @@ impl StorageInner {
                 task.trim_cf.complete(trim_result.clone());
             }
         });
+    }
+
+    /// A full log cache parks appends until an upload frees a block, so the
+    /// uploads in flight stop pacing themselves.
+    fn burst_inflight(&self) {
+        burst(&self.inflight_tasks.lock().expect("inflight poisoned"));
     }
 
     fn remove_inflight(&self, context: &Arc<TaskContext>) {
@@ -954,6 +961,13 @@ impl StorageInner {
         for handle in inflight {
             let _ = handle.await;
         }
+    }
+}
+
+fn burst(inflight: &[Arc<TaskContext>]) {
+    for context in inflight {
+        context.force.store(true, Ordering::Relaxed);
+        (context.burst)();
     }
 }
 
@@ -1219,6 +1233,43 @@ mod tests {
             h.manager.get_streams(&[stream]).await.unwrap()[0].end_offset,
             100
         );
+        h.storage.shutdown().await;
+    }
+
+    /// A block that filled slowly uploads at that slow rate. Once the cache is
+    /// full and appends are parked behind it, the upload must stop pacing.
+    #[tokio::test]
+    async fn full_cache_bursts_uploads_in_flight() {
+        let mut config = S3StorageConfig::test_defaults();
+        config.wal_cache_size = 32 * 1024;
+        config.wal_upload_threshold = 8 * 1024;
+        let h = harness(config);
+        h.storage.startup().await.unwrap();
+        let first = open_stream(&h.manager).await;
+        let second = open_stream(&h.manager).await;
+
+        h.storage
+            .submit(AppendContext::default(), record(first, 0, 1, &[0; 1024]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let flood = Instant::now();
+        let mut pending: Vec<_> = (1..6u64)
+            .map(|i| {
+                h.storage
+                    .submit(AppendContext::default(), record(first, i, 1, &[0; 1024]))
+            })
+            .collect();
+        pending.extend((0..40u64).map(|i| {
+            h.storage
+                .submit(AppendContext::default(), record(second, i, 1, &[0; 1024]))
+        }));
+        for result in futures::future::join_all(pending).await {
+            result.unwrap();
+        }
+        let elapsed = flood.elapsed();
+        assert!(elapsed < Duration::from_millis(900), "took {elapsed:?}");
         h.storage.shutdown().await;
     }
 

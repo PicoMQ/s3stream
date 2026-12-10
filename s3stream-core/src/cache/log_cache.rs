@@ -150,7 +150,6 @@ pub struct LogCacheBlock {
     block_id: u64,
     max_size: u64,
     max_stream_count: usize,
-    created: std::time::Instant,
     inner: Mutex<BlockInner>,
     size: AtomicU64,
     overflow: AtomicBool,
@@ -171,6 +170,7 @@ pub type FreeListener = Arc<dyn Fn(&[StreamRangeBound]) + Send + Sync>;
 
 struct BlockInner {
     map: HashMap<u64, StreamCache>,
+    first_record: Option<std::time::Instant>,
     last_record_offset: Option<RecordOffset>,
     free_listeners: Vec<FreeListener>,
 }
@@ -181,9 +181,9 @@ impl LogCacheBlock {
             block_id: BLOCK_ID_ALLOC.fetch_add(1, Ordering::Relaxed),
             max_size,
             max_stream_count,
-            created: std::time::Instant::now(),
             inner: Mutex::new(BlockInner {
                 map: HashMap::new(),
+                first_record: None,
                 last_record_offset: None,
                 free_listeners: Vec::new(),
             }),
@@ -197,8 +197,10 @@ impl LogCacheBlock {
         self.block_id
     }
 
-    pub fn created(&self) -> std::time::Instant {
-        self.created
+    /// When the block took its first record. A block can sit empty for any
+    /// length of time, so its fill rate is measured from here.
+    pub fn first_record(&self) -> Option<std::time::Instant> {
+        self.inner.lock().expect("block poisoned").first_record
     }
 
     pub fn is_full(&self) -> bool {
@@ -221,6 +223,9 @@ impl LogCacheBlock {
             self.overflow.store(true, Ordering::Relaxed);
             return false;
         }
+        inner
+            .first_record
+            .get_or_insert_with(std::time::Instant::now);
         self.size.fetch_add(occupied, Ordering::Relaxed);
         true
     }
@@ -837,6 +842,21 @@ mod tests {
                 .archive_current_block_if_contains(MATCH_ALL_STREAMS)
                 .is_some()
         );
+    }
+
+    /// An empty block has no fill rate. Its clock starts at the first record,
+    /// however long the block sat empty before.
+    #[test]
+    fn block_times_its_first_record() {
+        let block = LogCacheBlock::new(1 << 20, DEFAULT_MAX_BLOCK_STREAM_COUNT);
+        assert!(block.first_record().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let before = std::time::Instant::now();
+        assert!(block.put(record(1, 0, 1, 8)));
+        let first = block.first_record().unwrap();
+        assert!(first >= before);
+        assert!(block.put(record(1, 1, 1, 8)));
+        assert_eq!(block.first_record(), Some(first));
     }
 
     /// The archived block carries the last confirmed record offset for WAL trimming.
