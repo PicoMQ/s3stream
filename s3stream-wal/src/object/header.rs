@@ -12,8 +12,7 @@ pub const WAL_HEADER_MAGIC_V1: u32 = 0xEDCB_A987;
 pub const WAL_HEADER_SIZE_V1: usize = WAL_HEADER_SIZE_V0 + 8; // 48: + trimOffset
 pub const MAX_WAL_HEADER_SIZE: usize = WAL_HEADER_SIZE_V1;
 
-/// Trim offset value meaning "never trimmed". V0 headers always report `-1`.
-pub const TRIM_OFFSET_NONE: i64 = -1;
+const NEVER_TRIMMED: u64 = u64::MAX;
 
 /// Header of one WAL object. New objects are written v1. V0 is read-compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,8 +26,8 @@ pub struct WalObjectHeader {
     pub sticky_record_length: u64,
     pub node_id: u32,
     pub epoch: u64,
-    /// WAL trim watermark piggybacked at write time.`-1` before the first trim.
-    pub trim_offset: i64,
+    /// WAL trim watermark piggybacked at write time. Encoded as `-1` before the first trim.
+    pub trim_offset: Option<u64>,
 }
 
 impl WalObjectHeader {
@@ -38,7 +37,7 @@ impl WalObjectHeader {
         body_length: u64,
         node_id: u32,
         epoch: u64,
-        trim_offset: i64,
+        trim_offset: Option<u64>,
     ) -> Self {
         Self {
             magic: WAL_HEADER_MAGIC_V1,
@@ -69,7 +68,7 @@ impl WalObjectHeader {
         buf.put_u32(self.node_id);
         buf.put_u64(self.epoch);
         if self.magic == WAL_HEADER_MAGIC_V1 {
-            buf.put_i64(self.trim_offset);
+            buf.put_u64(self.trim_offset.unwrap_or(NEVER_TRIMMED));
         }
         buf.freeze()
     }
@@ -105,9 +104,10 @@ impl WalObjectHeader {
         let node_id = u32::from_be_bytes(buf[28..32].try_into().unwrap());
         let epoch = u64::from_be_bytes(buf[32..40].try_into().unwrap());
         let trim_offset = if magic == WAL_HEADER_MAGIC_V1 {
-            i64::from_be_bytes(buf[40..48].try_into().unwrap())
+            Some(u64::from_be_bytes(buf[40..48].try_into().unwrap()))
+                .filter(|&offset| offset != NEVER_TRIMMED)
         } else {
-            TRIM_OFFSET_NONE
+            None
         };
         Ok(Self {
             magic,
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn v1_round_trip() {
-        let h = WalObjectHeader::v1(1024, 8192, 3, 7, 512);
+        let h = WalObjectHeader::v1(1024, 8192, 3, 7, Some(512));
         let bytes = h.marshal();
         assert_eq!(bytes.len(), WAL_HEADER_SIZE_V1);
         let parsed = WalObjectHeader::unmarshal(&bytes).unwrap();
@@ -146,10 +146,13 @@ mod tests {
 
     #[test]
     fn v1_never_trimmed_writes_minus_one() {
-        let h = WalObjectHeader::v1(0, 100, 1, 1, TRIM_OFFSET_NONE);
+        let h = WalObjectHeader::v1(0, 100, 1, 1, None);
         let bytes = h.marshal();
         assert_eq!(&bytes[40..48], &(-1i64).to_be_bytes());
-        assert_eq!(WalObjectHeader::unmarshal(&bytes).unwrap().trim_offset, -1);
+        assert_eq!(
+            WalObjectHeader::unmarshal(&bytes).unwrap().trim_offset,
+            None
+        );
     }
 
     #[test]
@@ -166,16 +169,16 @@ mod tests {
         assert_eq!(parsed.magic, WAL_HEADER_MAGIC_V0);
         assert_eq!(parsed.size(), WAL_HEADER_SIZE_V0);
         assert_eq!(parsed.start_offset, 123);
-        assert_eq!(parsed.trim_offset, TRIM_OFFSET_NONE);
+        assert_eq!(parsed.trim_offset, None);
     }
 
     #[test]
     fn bad_magic_and_truncation_rejected() {
         assert!(WalObjectHeader::unmarshal(&[0u8; 2]).is_err());
-        let mut bytes = WalObjectHeader::v1(0, 0, 0, 0, -1).marshal().to_vec();
+        let mut bytes = WalObjectHeader::v1(0, 0, 0, 0, None).marshal().to_vec();
         bytes[0] ^= 0xFF;
         assert!(WalObjectHeader::unmarshal(&bytes).is_err());
-        let short = &WalObjectHeader::v1(0, 0, 0, 0, -1).marshal()[..20];
+        let short = &WalObjectHeader::v1(0, 0, 0, 0, None).marshal()[..20];
         assert!(WalObjectHeader::unmarshal(short).is_err());
     }
 
@@ -199,11 +202,12 @@ mod tests {
             match version {
                 0 => {
                     assert_eq!(parsed.magic, WAL_HEADER_MAGIC_V0);
-                    assert_eq!(parsed.trim_offset, TRIM_OFFSET_NONE);
+                    assert_eq!(parsed.trim_offset, None);
                 }
                 1 => {
                     assert_eq!(parsed.magic, WAL_HEADER_MAGIC_V1);
-                    assert_eq!(parsed.trim_offset, case["trim_offset"].as_i64().unwrap());
+                    let expected = case["trim_offset"].as_i64().unwrap();
+                    assert_eq!(parsed.trim_offset, u64::try_from(expected).ok());
                     // Re-marshal must be byte-identical to Java for v1 (the write path).
                     assert_eq!(parsed.marshal().as_ref(), golden.as_slice());
                 }

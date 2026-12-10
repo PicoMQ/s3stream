@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use thiserror::Error;
 
 /// Errors surfaced by the stream API.
@@ -42,6 +44,9 @@ pub enum StreamError {
 
     #[error("object: {0}")]
     Object(#[from] s3stream_object::ObjectError),
+
+    #[error("upload failed: {0}")]
+    Upload(Arc<StreamError>),
 
     #[error("unexpected: {0}")]
     Unexpected(String),

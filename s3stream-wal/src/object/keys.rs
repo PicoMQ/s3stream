@@ -7,7 +7,7 @@ use md5::{Digest, Md5};
 
 use s3stream_object::ObjectInfo;
 
-use super::header::{TRIM_OFFSET_NONE, calculate_end_offset_v0};
+use super::header::calculate_end_offset_v0;
 
 /// WAL data files align to 64 MiB boundaries.
 pub const DATA_FILE_ALIGN_SIZE: u64 = 64 * 1024 * 1024;
@@ -155,10 +155,6 @@ pub fn floor_align_offset(offset: u64) -> u64 {
 pub fn ceil_align_offset(offset: u64) -> u64 {
     offset.div_ceil(DATA_FILE_ALIGN_SIZE) * DATA_FILE_ALIGN_SIZE
 }
-
-/// Latest trim offset semantics helper: `TRIM_OFFSET_NONE` (-1) means never trimmed.
-pub use super::header::TRIM_OFFSET_NONE as NO_TRIM_OFFSET;
-const _: () = assert!(TRIM_OFFSET_NONE == -1);
 
 #[cfg(test)]
 mod tests {
