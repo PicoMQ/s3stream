@@ -70,9 +70,10 @@ pub struct RecoverResult {
 
 /// Callback invoked when a record is confirmed durable, in confirm (offset) order.
 ///
-/// `ConfirmWAL#onAppend` run on the WAL's single callback thread in bulk-completion
-/// explicitly. Implementations call it from their ordered completion path *before*
-/// resolving the append future. Arguments: (record, record_offset, next_offset).
+/// Implementations call it from their ordered completion path *before*
+/// resolving the append future, with no lock of their own held, so the
+/// listener may submit to the same WAL. Arguments: (record, record_offset,
+/// next_offset).
 pub type AppendListener =
     std::sync::Arc<dyn Fn(&StreamRecordBatch, RecordOffset, RecordOffset) + Send + Sync>;
 
@@ -150,14 +151,16 @@ pub trait WriteAheadLog: Send + Sync {
     fn uri(&self) -> &str;
 
     /// Place one record in the log, returning a future that completes when it is
-    /// durable. Fails fast with `WalError::OverCapacity` when unconfirmed bytes
-    /// exceed the configured cap (caller backs off and force-uploads).
+    /// durable. Fails fast when the log cannot take it now: with
+    /// [`WalError::OverCapacity`] when unconfirmed bytes exceed the configured
+    /// cap (the caller waits), with [`WalError::NoSpace`] when the log is full
+    /// until it is trimmed (the caller uploads and trims).
     ///
     /// Callers get their log positions in call order, which is why this is not
     /// `async`: a caller that needs two records adjacent in the log only has to
     /// call this twice in sequence, with no await in between where another
     /// caller's record could be interleaved. Durability still completes out of
-    /// order. A full WAL surfaces as [`WalError::OverCapacity`].
+    /// order.
     fn submit(&self, record: StreamRecordBatch) -> Result<PendingAppend, WalError>;
 
     /// Append one record and wait for durability.
@@ -194,4 +197,21 @@ pub trait WriteAheadLog: Send + Sync {
 
     /// Release `data <= offset`.
     async fn trim(&self, offset: RecordOffset) -> Result<(), WalError>;
+
+    /// Bytes of records taken and not durable yet. Zero for a WAL that
+    /// holds none in memory.
+    fn buffered_bytes(&self) -> u64 {
+        0
+    }
+
+    /// The most [`Self::buffered_bytes`] may reach before `submit` answers
+    /// `OverCapacity`. Zero for a WAL without such a limit.
+    fn max_buffered_bytes(&self) -> u64 {
+        0
+    }
+
+    /// How many uploads are in flight, each holding a copy of its records.
+    fn uploads(&self) -> usize {
+        0
+    }
 }

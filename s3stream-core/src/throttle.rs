@@ -449,10 +449,11 @@ impl ObjectStorage for ThrottledObjectStorage {
         &self,
         options: &WriteOptions,
         key: &str,
-        data: Bytes,
+        data: Vec<Bytes>,
     ) -> Result<WriteResult, ObjectError> {
         if let Some(outbound) = &self.outbound {
-            outbound.acquire(options.throttle, data.len() as u64).await;
+            let size: usize = data.iter().map(Bytes::len).sum();
+            outbound.acquire(options.throttle, size as u64).await;
         }
         self.inner.write(options, key, data).await
     }
@@ -499,9 +500,10 @@ struct ThrottledMultipartWriter {
 
 #[async_trait]
 impl MultipartWriter for ThrottledMultipartWriter {
-    async fn write(&mut self, part: Bytes) -> Result<(), ObjectError> {
+    async fn write(&mut self, part: Vec<Bytes>) -> Result<(), ObjectError> {
         if let Some(outbound) = &self.outbound {
-            outbound.acquire(self.throttle, part.len() as u64).await;
+            let size: usize = part.iter().map(Bytes::len).sum();
+            outbound.acquire(self.throttle, size as u64).await;
         }
         self.inner.write(part).await
     }
@@ -643,14 +645,20 @@ mod tests {
             ..Default::default()
         };
         storage
-            .write(&opts, "obj", Bytes::from(vec![7u8; 100]))
+            .write(&opts, "obj", vec![Bytes::from(vec![7u8; 100])])
             .await
             .unwrap();
         assert_eq!(outbound.available_tokens(), 900);
 
         let mut writer = storage.writer(&opts, "obj2").await.unwrap();
-        writer.write(Bytes::from(vec![1u8; 50])).await.unwrap();
-        writer.write(Bytes::from(vec![2u8; 30])).await.unwrap();
+        writer
+            .write(vec![Bytes::from(vec![1u8; 50])])
+            .await
+            .unwrap();
+        writer
+            .write(vec![Bytes::from(vec![2u8; 30])])
+            .await
+            .unwrap();
         writer.finish().await.unwrap();
         assert_eq!(outbound.available_tokens(), 820);
 
@@ -686,7 +694,11 @@ mod tests {
             None,
         );
         storage
-            .write(&WriteOptions::default(), "obj", Bytes::from(vec![9u8; 200]))
+            .write(
+                &WriteOptions::default(),
+                "obj",
+                vec![Bytes::from(vec![9u8; 200])],
+            )
             .await
             .unwrap();
 

@@ -1,7 +1,7 @@
 //! Object format and object-storage abstraction for s3stream.
 //!
-//! Contains the on-object byte format (data blocks, index block, footer, composite
-//! objects. See `specification/object-format.md`), object key/metadata types, and the
+//! Contains the on-object byte format (data blocks, index block, footer. See
+//! `specification/object-format.md`), object key/metadata types, and the
 //! `ObjectStorage` trait that everything above uses to talk to S3-compatible storage.
 //!
 //! Layering rule: crates above (`s3stream-wal`, `s3stream-core`) depend on the

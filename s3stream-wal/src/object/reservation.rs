@@ -64,7 +64,7 @@ impl ReservationService for ObjectReservationService {
             .write(
                 &options,
                 &self.path(node_id),
-                Self::target_bytes(node_id, epoch, failover),
+                vec![Self::target_bytes(node_id, epoch, failover)],
             )
             .await?;
         Ok(())

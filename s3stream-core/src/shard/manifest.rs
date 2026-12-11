@@ -22,6 +22,17 @@ pub struct Object {
     /// When the oldest and the newest record in it were written.
     pub oldest_ms: i64,
     pub newest_ms: i64,
+    /// The lowest and the highest stream id it holds. A lookup of another
+    /// stream passes the object over without reading it.
+    pub lowest_stream: u64,
+    pub highest_stream: u64,
+}
+
+impl Object {
+    /// Whether the object may hold records of the stream.
+    pub fn holds(&self, stream_id: u64) -> bool {
+        (self.lowest_stream..=self.highest_stream).contains(&stream_id)
+    }
 }
 
 /// A stream cut short at its start: records below `offset` are gone, even
@@ -35,7 +46,7 @@ pub struct Trim {
 /// What a shard durably is: its objects and the trims compaction has not
 /// finished applying.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Loaded {
+pub struct ShardContents {
     pub objects: Vec<Object>,
     pub trims: Vec<Trim>,
 }
@@ -47,33 +58,60 @@ pub struct Change {
     pub removed: Vec<u64>,
     /// Trims to record. A stream has one trim, and a later one replaces it.
     pub trimmed: Vec<Trim>,
-    /// Streams whose trim no object reaches below any more.
-    pub untrimmed: Vec<u64>,
+    /// Trims no object reaches below any more. One is dropped only while
+    /// the stream is still trimmed to that offset, so a trim that moved on
+    /// in the meantime stays.
+    pub finished_trims: Vec<Trim>,
+}
+
+/// A shard and the epoch a node serves it at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardEpoch {
+    pub shard_id: u64,
+    pub epoch: u64,
+}
+
+/// One shard's part of a commit: its change, under the epoch the shard is
+/// served at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardChange {
+    pub shard_id: u64,
+    pub epoch: u64,
+    pub change: Change,
 }
 
 /// A shard's objects and trims, kept by the host.
 ///
 /// Contract:
 /// - `load` returns every object and every trim of the shard, in any order.
-/// - `lease` hands out `count` consecutive object ids and returns the first.
+/// - `prepare` hands out `count` consecutive object ids and returns the first.
 ///   An id that no commit adds within `ttl_ms` is reported by `removed`.
-/// - `commit` applies the whole change or none of it, and fails with
-///   [`StreamError::ShardFenced`] when `epoch` is no longer the shard's epoch.
-///   Comparing epochs is the host's job. The engine only passes on the number
-///   it was given.
+/// - `commit` takes the changes of any number of shards and makes them
+///   durable in one step, so an upload costs one commit however many shards
+///   it wrote to. It answers for each shard in the order given: a shard's
+///   change is applied whole or not at all, and one that fails does not hold
+///   the others back. A shard whose `epoch` is no longer its epoch fails with
+///   [`StreamError::ShardFenced`]. Comparing epochs is the host's job. The
+///   engine only passes on the number it was given. The call itself fails
+///   only when nothing was applied.
 /// - `removed` lists object ids dropped at or before `before_ms`, oldest
-///   first, at most `limit`. `forget` is called once their files are deleted.
+///   first, at most `limit`. `delete` is called once their files are deleted.
 #[async_trait]
 pub trait Manifest: Send + Sync {
-    async fn load(&self, shard_id: u64) -> Result<Loaded, StreamError>;
+    /// What each of the shards durably is, in the order given, read at
+    /// once.
+    async fn load(&self, shard_ids: &[u64]) -> Result<Vec<ShardContents>, StreamError>;
 
-    async fn lease(&self, count: u64, ttl_ms: u64) -> Result<u64, StreamError>;
+    async fn prepare(&self, count: u64, ttl_ms: u64) -> Result<u64, StreamError>;
 
-    async fn commit(&self, shard_id: u64, epoch: u64, change: Change) -> Result<(), StreamError>;
+    async fn commit(
+        &self,
+        changes: Vec<ShardChange>,
+    ) -> Result<Vec<Result<(), StreamError>>, StreamError>;
 
     async fn removed(&self, before_ms: i64, limit: usize) -> Result<Vec<u64>, StreamError>;
 
-    async fn forget(&self, object_ids: &[u64]) -> Result<(), StreamError>;
+    async fn delete(&self, object_ids: &[u64]) -> Result<(), StreamError>;
 }
 
 /// Applies a change to a shard's objects, kept sorted by `first`.
@@ -135,6 +173,8 @@ mod tests {
             last,
             oldest_ms: 0,
             newest_ms: 0,
+            lowest_stream: 0,
+            highest_stream: u64::MAX,
         }
     }
 

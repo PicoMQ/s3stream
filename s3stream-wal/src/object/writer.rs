@@ -41,6 +41,8 @@ struct Bulk {
     size: u64,
     records: Vec<PendingRecord>,
     complete_tx: watch::Sender<bool>,
+    /// Set once the batch is full and waits out the minimum interval.
+    deferred: bool,
 }
 
 impl Bulk {
@@ -66,6 +68,8 @@ struct WriterState {
     active: Option<Bulk>,
     bulk_seq: u64,
     last_bulk_force_upload: Instant,
+    /// When the last batch was sealed.
+    last_seal: Option<Instant>,
     last_inactive_complete: Option<watch::Receiver<bool>>,
     waiting: VecDeque<Bulk>,
     uploading: VecDeque<UploadingBulk>,
@@ -124,6 +128,7 @@ impl ObjectWalWriter {
                 active: None,
                 bulk_seq: 0,
                 last_bulk_force_upload: Instant::now(),
+                last_seal: None,
                 last_inactive_complete: None,
                 waiting: VecDeque::new(),
                 uploading: VecDeque::new(),
@@ -275,11 +280,12 @@ impl ObjectWalWriter {
                 ack: ack_tx,
             });
             active.size += data_size;
-            if active.size > inner.config.max_bytes_in_batch
-                || inner.config.open_mode == OpenMode::Recovery
-            {
+            let full = active.size > inner.config.max_bytes_in_batch;
+            if inner.config.open_mode == OpenMode::Recovery {
                 seal_active(inner, &mut state);
                 true
+            } else if full {
+                seal_full(inner, &mut state)
             } else {
                 false
             }
@@ -443,6 +449,17 @@ impl ObjectWalWriter {
         Ok(())
     }
 
+    /// Bytes of records taken and not durable yet.
+    pub fn buffered_bytes(&self) -> u64 {
+        self.inner.buffered_data_bytes.load(Ordering::SeqCst)
+    }
+
+    /// How many batches are being uploaded.
+    pub fn uploads(&self) -> usize {
+        let state = self.inner.state.lock().expect("writer state poisoned");
+        state.uploading.len()
+    }
+
     pub fn object_list(&self) -> Result<Vec<WalObject>, WalError> {
         self.check_status()?;
         let state = self.inner.state.lock().expect("writer state poisoned");
@@ -487,6 +504,7 @@ fn new_active_bulk(inner: &Arc<Inner>, state: &mut WriterState) {
         size: 0,
         records: Vec::new(),
         complete_tx,
+        deferred: false,
     });
 
     let now = Instant::now();
@@ -498,7 +516,35 @@ fn new_active_bulk(inner: &Arc<Inner>, state: &mut WriterState) {
         .unwrap_or(Duration::ZERO);
     let delay = since_last.max(inner.min_bulk_upload_interval).min(batch);
     state.last_bulk_force_upload = now + delay;
+    seal_after(inner, seq, delay);
+}
 
+/// Seals a batch that reached its size. Returns false when the batch
+/// before it was sealed less than the minimum interval ago: the batch then
+/// keeps filling and is sealed once that interval is over.
+fn seal_full(inner: &Arc<Inner>, state: &mut WriterState) -> bool {
+    let wait = state.last_seal.map_or(Duration::ZERO, |last| {
+        inner
+            .config
+            .min_batch_interval
+            .saturating_sub(last.elapsed())
+    });
+    if wait.is_zero() {
+        seal_active(inner, state);
+        return true;
+    }
+
+    if let Some(active) = state.active.as_mut()
+        && !active.deferred
+    {
+        active.deferred = true;
+        seal_after(inner, active.seq, wait);
+    }
+    false
+}
+
+/// Seals the batch `seq` after `delay`, if it is still the one filling.
+fn seal_after(inner: &Arc<Inner>, seq: u64, delay: Duration) {
     let weak = Arc::downgrade(inner);
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
@@ -524,6 +570,7 @@ fn seal_active(inner: &Arc<Inner>, state: &mut WriterState) {
     };
     let next = ceil_align_offset(inner.next_offset.load(Ordering::SeqCst) + bulk.size);
     inner.next_offset.store(next, Ordering::SeqCst);
+    state.last_seal = Some(Instant::now());
     state.last_inactive_complete = Some(bulk.complete_tx.subscribe());
     state.waiting.push_back(bulk);
 }
@@ -600,7 +647,7 @@ async fn upload_bulk(
     };
     let result = inner
         .storage
-        .write(&write_options, &path, payload.freeze())
+        .write(&write_options, &path, vec![payload.freeze()])
         .await;
 
     {
@@ -759,6 +806,47 @@ mod tests {
             1,
             Bytes::copy_from_slice(payload),
         )
+    }
+
+    #[tokio::test]
+    async fn a_full_batch_is_sealed_at_once_without_a_minimum_interval() {
+        let storage = Arc::new(MemoryObjectStorage::new(0));
+        let mut config = test_config(60_000);
+        config.max_bytes_in_batch = 1;
+        let writer = ObjectWalWriter::new(storage, config);
+        writer.start().await.unwrap();
+
+        for offset in 0..3 {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                writer.append(record(1, offset, b"x")),
+            )
+            .await
+            .expect("a full batch does not wait for the interval")
+            .unwrap();
+        }
+        assert_eq!(writer.object_list().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_full_batch_waits_out_the_minimum_interval_and_keeps_filling() {
+        let storage = Arc::new(MemoryObjectStorage::new(0));
+        let mut config = test_config(60_000);
+        config.max_bytes_in_batch = 1;
+        config.min_batch_interval = Duration::from_millis(300);
+        let writer = ObjectWalWriter::new(storage, config);
+        writer.start().await.unwrap();
+
+        writer.append(record(1, 0, b"x")).await.unwrap();
+        let sealed = Instant::now();
+        let second = writer.append(record(1, 1, b"y"));
+        let third = writer.append(record(1, 2, b"z"));
+        let (second, third) = tokio::join!(second, third);
+        second.unwrap();
+        third.unwrap();
+
+        assert!(sealed.elapsed() >= Duration::from_millis(250));
+        assert_eq!(writer.object_list().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -974,12 +1062,12 @@ mod tests {
                 &self,
                 options: &WriteOptions,
                 key: &str,
-                data: Bytes,
+                data: Vec<Bytes>,
             ) -> Result<WriteResult, ObjectError> {
                 self.puts
                     .lock()
                     .unwrap()
-                    .push((key.to_string(), data.clone()));
+                    .push((key.to_string(), Bytes::from(data.concat())));
                 self.inner.write(options, key, data).await
             }
             async fn writer(

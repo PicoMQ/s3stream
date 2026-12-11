@@ -1,6 +1,7 @@
 //! The public stream API: what hosts embed and call.
 
 pub mod error;
+pub mod memory;
 pub mod record;
 pub mod results;
 
@@ -10,9 +11,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::context::{AppendContext, FetchContext};
-use crate::shard::Extent;
+use crate::shard::{Extent, ShardEpoch};
 
 pub use error::StreamError;
+pub use memory::{Budget, Memory};
 pub use record::RecordBatch;
 pub use results::{AppendResult, FetchResult, PendingAppend, RecordBatchWithContext};
 
@@ -31,6 +33,11 @@ pub trait Stream: Send + Sync {
 
     /// Next offset an append would receive.
     fn next_offset(&self) -> u64;
+
+    /// Resolves once every record below `offset` is durable. Fails when the
+    /// handle stops first, as it does after an append fails: what was
+    /// submitted after that append may never be durable.
+    async fn durable(&self, offset: u64) -> Result<(), StreamError>;
 
     /// The offset of the oldest record still readable.
     async fn start_offset(&self) -> Result<u64, StreamError>;
@@ -87,11 +94,15 @@ pub trait Stream: Send + Sync {
 /// and releases a shard before it hands ownership to another node.
 #[async_trait]
 pub trait StreamClient: Send + Sync {
-    /// Starts serving a shard at the epoch the host gave this node.
-    async fn adopt(&self, shard_id: u64, epoch: u64) -> Result<(), StreamError>;
+    /// Starts serving the shards, each at the epoch the host gave this
+    /// node for it, reading what they hold at once.
+    async fn adopt(&self, shards: &[ShardEpoch]) -> Result<(), StreamError>;
 
-    /// Uploads what the shard still has to write and stops serving it.
-    async fn release(&self, shard_id: u64) -> Result<(), StreamError>;
+    /// Uploads what the shards still have to write and stops serving them,
+    /// all of them or none: one upload covers them, and no record lands in
+    /// any of them once the release begins. A shard this node does not
+    /// serve is passed over.
+    async fn release(&self, shard_ids: &[u64]) -> Result<(), StreamError>;
 
     /// Replays this node's own WAL into the shards adopted so far.
     async fn recover(&self) -> Result<(), StreamError>;
@@ -99,8 +110,8 @@ pub trait StreamClient: Send + Sync {
     /// A stream of a served shard.
     async fn stream(&self, shard_id: u64, stream_id: u64) -> Result<Arc<dyn Stream>, StreamError>;
 
-    /// Every stream a served shard holds in its objects, with the offsets
-    /// and bytes it takes up there.
+    /// Every stream a shard holds in its objects, with the offsets and
+    /// bytes it takes up there. The shard does not have to be served here.
     async fn streams(&self, shard_id: u64) -> Result<HashMap<u64, Extent>, StreamError>;
 
     async fn shutdown(&self);

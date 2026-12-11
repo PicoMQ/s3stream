@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use s3stream_object::{
@@ -9,10 +9,11 @@ use s3stream_object::{
 };
 
 use crate::api::StreamError;
-use crate::shard::manifest::{Manifest, Object};
-use crate::shard::shards::{Shard, Shards, Written};
+use crate::shard::index::blocks_of;
+use crate::shard::manifest::{Manifest, Object, Trim};
+use crate::shard::shards::{NewObject, Shard, Shards};
 
-const LEASE_MS: u64 = 60 * 60 * 1000;
+const PREPARE_TTL_MS: u64 = 60 * 60 * 1000;
 
 /// What of a stream compaction keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,16 +21,16 @@ pub enum Retention {
     /// Records older than `age_ms` and records beyond the newest `bytes`
     /// may be dropped. The stream's last block is kept whatever the limits
     /// say, so the stream always knows where it ends.
-    Kept {
+    Limits {
         age_ms: Option<u64>,
         bytes: Option<u64>,
     },
     /// The stream is deleted. Everything of it is dropped.
-    Gone,
+    Deleted,
 }
 
 impl Retention {
-    pub const FOREVER: Self = Self::Kept {
+    pub const UNLIMITED: Self = Self::Limits {
         age_ms: None,
         bytes: None,
     };
@@ -37,17 +38,17 @@ impl Retention {
 
 /// The host's say on what compaction keeps.
 #[async_trait]
-pub trait Policy: Send + Sync {
+pub trait RetentionPolicy: Send + Sync {
     async fn retention(&self, stream_id: u64) -> Result<Retention, StreamError>;
 }
 
 /// Keeps every stream forever.
-pub struct KeepAll;
+pub struct Unlimited;
 
 #[async_trait]
-impl Policy for KeepAll {
+impl RetentionPolicy for Unlimited {
     async fn retention(&self, _stream_id: u64) -> Result<Retention, StreamError> {
-        Ok(Retention::FOREVER)
+        Ok(Retention::UNLIMITED)
     }
 }
 
@@ -66,6 +67,16 @@ pub struct CompactConfig {
     /// An object is rewritten once at least this share of its bytes, in
     /// percent, can be dropped.
     pub expired_percent: u64,
+    /// The least time between two expire passes over a shard that changed.
+    /// A pass reads the index block of each object of the shard and asks
+    /// the policy once for each stream in them, so this bounds that cost
+    /// for a shard that takes uploads all the time. Retention by bytes can
+    /// run over by what is written in this time.
+    pub expire_changed_ms: i64,
+    /// A shard that has not changed gets an expire pass again after this
+    /// long. That pass is the one that notices a change of the policy
+    /// there, such as a deleted stream.
+    pub expire_unchanged_ms: i64,
     pub object_block_size: usize,
     pub object_part_size: usize,
 }
@@ -78,9 +89,18 @@ impl Default for CompactConfig {
             max_object_size: 1024 * 1024 * 1024,
             window_ms: 24 * 60 * 60 * 1000,
             expired_percent: 50,
+            expire_changed_ms: 5 * 60 * 1000,
+            expire_unchanged_ms: 60 * 60 * 1000,
             object_block_size: 1024 * 1024,
             object_part_size: 16 * 1024 * 1024,
         }
+    }
+}
+
+fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -123,12 +143,46 @@ pub fn plan(objects: &[Object], config: &CompactConfig) -> Option<Range<usize>> 
 /// no longer keeps.
 pub struct Compactor {
     storage: Arc<dyn ObjectStorage>,
-    policy: Arc<dyn Policy>,
+    policy: Arc<dyn RetentionPolicy>,
     config: CompactConfig,
+    expiries: Mutex<HashMap<u64, Expiry>>,
+}
+
+/// The last expire pass over a shard, kept to tell when the next is due.
+/// Nothing more can be dropped there until the shard changes, an age limit
+/// comes due at `due_ms`, or the policy changes. The first two are known
+/// here. The third is not, which is why an unchanged shard still gets a
+/// pass `expire_unchanged_ms` after `at_ms`.
+///
+/// A shard that changed gets its next pass `expire_changed_ms` after
+/// `at_ms`, not at once: a busy shard changes with every upload, and a
+/// pass costs an index read for each object and a policy call for each
+/// stream.
+#[derive(Clone, Copy)]
+struct Expiry {
+    epoch: u64,
+    changes: u64,
+    at_ms: i64,
+    due_ms: Option<i64>,
+}
+
+impl Expiry {
+    fn due(&self, shard: &Shard, now_ms: i64, config: &CompactConfig) -> bool {
+        let since_ms = now_ms.saturating_sub(self.at_ms);
+        let interval_ms = if self.changes == shard.changes() {
+            config.expire_unchanged_ms
+        } else {
+            config.expire_changed_ms
+        };
+
+        self.epoch != shard.epoch()
+            || since_ms >= interval_ms
+            || self.due_ms.is_some_and(|due_ms| now_ms >= due_ms)
+    }
 }
 
 /// The blocks of one stream in one object that a rewrite keeps.
-struct Kept {
+struct StreamBlocks {
     stream_id: u64,
     reader: Arc<ObjectReader>,
     blocks: Vec<DataBlockIndex>,
@@ -136,23 +190,35 @@ struct Kept {
 
 /// What a rewrite of some objects would keep, and how many bytes it drops.
 struct Rewrite {
-    kept: Vec<Kept>,
+    blocks: Vec<StreamBlocks>,
     dropped: u64,
     total: u64,
-    /// Streams whose trim nothing reaches below once this is written.
-    untrimmed: Vec<u64>,
+    /// Trims nothing reaches below once this is written.
+    finished_trims: Vec<Trim>,
+    /// When the first block that is kept now passes its age limit.
+    due_ms: Option<i64>,
+}
+
+/// What a pass has worked out about a stream. It holds for the whole pass,
+/// since a rewrite only drops what these already count as gone.
+#[derive(Clone, Copy)]
+struct Bounds {
+    retention: Retention,
+    cutoff: Option<u64>,
+    end: Option<u64>,
 }
 
 impl Compactor {
     pub fn new(
         storage: Arc<dyn ObjectStorage>,
-        policy: Arc<dyn Policy>,
+        policy: Arc<dyn RetentionPolicy>,
         config: CompactConfig,
     ) -> Self {
         Self {
             storage,
             policy,
             config,
+            expiries: Mutex::new(HashMap::new()),
         }
     }
 
@@ -160,20 +226,27 @@ impl Compactor {
     /// merging, then rewrites what has mostly expired. Returns how many
     /// rewrites it made. A shard that fails is logged and skipped, so one
     /// shard cannot hold up the others.
-    pub async fn pass(&self, shards: &Shards, now_ms: i64) -> usize {
+    pub async fn run(&self, shards: &Shards, now_ms: i64) -> usize {
         let mut rewrites = 0;
-        for shard in shards.held() {
-            match self.tidy(&shard, now_ms).await {
+        let served = shards.served();
+        for shard in &served {
+            match self.run_on(shard, now_ms).await {
                 Ok(count) => rewrites += count,
                 Err(error) => {
                     tracing::warn!(shard_id = shard.shard_id(), %error, "compaction failed");
                 }
             }
         }
+
+        let served: HashSet<u64> = served.iter().map(|shard| shard.shard_id()).collect();
+        self.expiries
+            .lock()
+            .expect("expiries poisoned")
+            .retain(|shard_id, _| served.contains(shard_id));
         rewrites
     }
 
-    async fn tidy(&self, shard: &Shard, now_ms: i64) -> Result<usize, StreamError> {
+    async fn run_on(&self, shard: &Shard, now_ms: i64) -> Result<usize, StreamError> {
         let mut rewrites = 0;
         while self.compact(shard, now_ms).await? {
             rewrites += 1;
@@ -189,7 +262,8 @@ impl Compactor {
             return Ok(false);
         };
         let inputs = &objects[run];
-        let rewrite = self.weigh(shard, inputs, now_ms).await?;
+        let mut bounds = HashMap::new();
+        let rewrite = self.select(shard, inputs, now_ms, &mut bounds).await?;
         self.rewrite(shard, inputs, rewrite).await?;
         Ok(true)
     }
@@ -197,10 +271,19 @@ impl Compactor {
     /// Rewrites each object that holds mostly records the policy no longer
     /// keeps. Returns how many objects it rewrote or removed.
     pub async fn expire(&self, shard: &Shard, now_ms: i64) -> Result<usize, StreamError> {
+        let last = self.expiry(shard.shard_id());
+        if last.is_some_and(|last| !last.due(shard, now_ms, &self.config)) {
+            return Ok(0);
+        }
+
+        let changes = shard.changes();
+        let mut due_ms: Option<i64> = None;
         let mut rewritten = 0;
+        let mut bounds = HashMap::new();
         for object in shard.index().objects().iter() {
             let inputs = std::slice::from_ref(object);
-            let rewrite = self.weigh(shard, inputs, now_ms).await?;
+            let rewrite = self.select(shard, inputs, now_ms, &mut bounds).await?;
+            due_ms = earliest(due_ms, rewrite.due_ms);
             let due = rewrite.total > 0
                 && rewrite.dropped.saturating_mul(100)
                     >= rewrite.total.saturating_mul(self.config.expired_percent)
@@ -210,15 +293,37 @@ impl Compactor {
                 rewritten += 1;
             }
         }
+
+        // `changes` was read before the pass, so a rewrite above counts as
+        // a change and the shard gets its next pass as a changed one.
+        let expiry = Expiry {
+            epoch: shard.epoch(),
+            changes,
+            at_ms: now_ms,
+            due_ms,
+        };
+        self.expiries
+            .lock()
+            .expect("expiries poisoned")
+            .insert(shard.shard_id(), expiry);
         Ok(rewritten)
     }
 
+    fn expiry(&self, shard_id: u64) -> Option<Expiry> {
+        self.expiries
+            .lock()
+            .expect("expiries poisoned")
+            .get(&shard_id)
+            .copied()
+    }
+
     /// Decides, stream by stream, which blocks of the inputs are kept.
-    async fn weigh(
+    async fn select(
         &self,
         shard: &Shard,
         inputs: &[Object],
         now_ms: i64,
+        bounds: &mut HashMap<u64, Bounds>,
     ) -> Result<Rewrite, StreamError> {
         let mut readers = Vec::with_capacity(inputs.len());
         let mut streams = BTreeSet::new();
@@ -230,34 +335,33 @@ impl Compactor {
         }
 
         let mut rewrite = Rewrite {
-            kept: Vec::new(),
+            blocks: Vec::new(),
             dropped: 0,
             total: 0,
-            untrimmed: Vec::new(),
+            finished_trims: Vec::new(),
+            due_ms: None,
         };
         for stream_id in streams {
-            let retention = self.policy.retention(stream_id).await?;
-            let trimmed = shard.trimmed(stream_id);
-            let budget = match retention {
-                Retention::Kept {
-                    bytes: Some(bytes), ..
-                } => shard.index().cutoff(stream_id, bytes).await?,
-                _ => None,
+            let Bounds {
+                retention,
+                cutoff,
+                end,
+            } = match bounds.get(&stream_id) {
+                Some(known) => *known,
+                None => {
+                    let known = self.bounds(shard, stream_id).await?;
+                    bounds.insert(stream_id, known);
+                    known
+                }
             };
-            let floor = trimmed.max(budget);
-            let end = shard.index().end(stream_id).await?;
+            let trimmed = shard.trimmed(stream_id);
+            let floor = trimmed.max(cutoff);
 
             let mut oldest_here = None;
             let mut oldest_kept = None;
             for (object, reader) in inputs.iter().zip(&readers) {
                 let info = reader.basic_object_info().await?;
-                let blocks: Vec<DataBlockIndex> = info
-                    .index_block
-                    .entries()
-                    .iter()
-                    .filter(|entry| entry.stream_id == stream_id)
-                    .copied()
-                    .collect();
+                let blocks = blocks_of(&info.index_block, stream_id).to_vec();
                 let (Some(first), Some(last)) = (blocks.first(), blocks.last().copied()) else {
                     continue;
                 };
@@ -266,12 +370,15 @@ impl Compactor {
                 rewrite.total += bytes;
 
                 let blocks = match retention {
-                    Retention::Gone => Vec::new(),
-                    Retention::Kept { age_ms, .. } => {
-                        let aged = age_ms.is_some_and(|age_ms| {
-                            let age_ms = i64::try_from(age_ms).unwrap_or(i64::MAX);
-                            now_ms.saturating_sub(object.newest_ms) > age_ms
-                        });
+                    Retention::Deleted => Vec::new(),
+                    Retention::Limits { age_ms, .. } => {
+                        let age_ms = age_ms.map(|age_ms| i64::try_from(age_ms).unwrap_or(i64::MAX));
+                        let aged = age_ms
+                            .is_some_and(|age_ms| now_ms.saturating_sub(object.newest_ms) > age_ms);
+                        if let (Some(age_ms), false) = (age_ms, aged) {
+                            let at = object.newest_ms.saturating_add(age_ms).saturating_add(1);
+                            rewrite.due_ms = earliest(rewrite.due_ms, Some(at));
+                        }
                         let mut blocks: Vec<DataBlockIndex> = blocks
                             .into_iter()
                             .filter(|_| !aged)
@@ -288,7 +395,7 @@ impl Compactor {
                 rewrite.dropped += bytes - kept;
                 if let Some(first) = blocks.first() {
                     oldest_kept.get_or_insert(first.start_offset);
-                    rewrite.kept.push(Kept {
+                    rewrite.blocks.push(StreamBlocks {
                         stream_id,
                         reader: Arc::clone(reader),
                         blocks,
@@ -310,10 +417,28 @@ impl Compactor {
                 None => shard.index().start_after(stream_id, newest).await?,
             };
             if start.is_none_or(|start| start >= trimmed) {
-                rewrite.untrimmed.push(stream_id);
+                rewrite.finished_trims.push(Trim {
+                    stream_id,
+                    offset: trimmed,
+                });
             }
         }
         Ok(rewrite)
+    }
+
+    async fn bounds(&self, shard: &Shard, stream_id: u64) -> Result<Bounds, StreamError> {
+        let retention = self.policy.retention(stream_id).await?;
+        let cutoff = match retention {
+            Retention::Limits {
+                bytes: Some(bytes), ..
+            } => shard.index().cutoff(stream_id, bytes).await?,
+            _ => None,
+        };
+        Ok(Bounds {
+            retention,
+            cutoff,
+            end: shard.index().end(stream_id).await?,
+        })
     }
 
     /// Writes what is kept into one object and swaps it for the inputs. When
@@ -325,12 +450,14 @@ impl Compactor {
         rewrite: Rewrite,
     ) -> Result<(), StreamError> {
         let replaced: Vec<u64> = inputs.iter().map(|object| object.object_id).collect();
-        if rewrite.kept.is_empty() {
-            shard.replace(&replaced, None, rewrite.untrimmed).await?;
+        if rewrite.blocks.is_empty() {
+            shard
+                .replace(&replaced, None, rewrite.finished_trims)
+                .await?;
             return Ok(());
         }
 
-        let object_id = shard.manifest().lease(1, LEASE_MS).await?;
+        let object_id = shard.manifest().prepare(1, PREPARE_TTL_MS).await?;
         let mut writer = ObjectWriter::open(
             object_id,
             &*self.storage,
@@ -339,24 +466,27 @@ impl Compactor {
             WriteOptions::default(),
         )
         .await?;
-        for kept in &rewrite.kept {
-            for block in &kept.blocks {
-                let data = kept.reader.read_block(block).await?;
+        for stream in &rewrite.blocks {
+            for block in &stream.blocks {
+                let data = stream.reader.read_block(block).await?;
                 let records = decode_data_block(&data)?;
-                writer.write(kept.stream_id, &records).await?;
+                writer.write(stream.stream_id, &records).await?;
             }
         }
         writer.close().await?;
 
-        let written = Written {
+        let kept = rewrite.blocks.iter().map(|stream| stream.stream_id);
+        let written = NewObject {
             object_id,
             size: writer.size(),
-            attributes: ObjectAttributes::new(writer.bucket_id(), false, false),
+            attributes: ObjectAttributes::new(writer.bucket_id()),
             oldest_ms: inputs.iter().map(|o| o.oldest_ms).min().unwrap_or(0),
             newest_ms: inputs.iter().map(|o| o.newest_ms).max().unwrap_or(0),
+            lowest_stream: kept.clone().min().unwrap_or(0),
+            highest_stream: kept.max().unwrap_or(0),
         };
         shard
-            .replace(&replaced, Some(written), rewrite.untrimmed)
+            .replace(&replaced, Some(written), rewrite.finished_trims)
             .await?;
         Ok(())
     }
@@ -385,7 +515,7 @@ pub async fn sweep(
         })
         .collect();
     storage.delete(&paths).await?;
-    manifest.forget(&object_ids).await?;
+    manifest.delete(&object_ids).await?;
     Ok(object_ids.len())
 }
 
@@ -399,11 +529,13 @@ mod tests {
 
     use super::*;
     use crate::shard::index::Readers;
+    use crate::shard::manifest::ShardEpoch;
     use crate::shard::memory::MemoryManifest;
     use crate::shard::shards::Shards;
 
     const SHARD: u64 = 1;
-    const HOUR: i64 = 60 * 60 * 1000;
+    const MINUTE: i64 = 60 * 1000;
+    const HOUR: i64 = 60 * MINUTE;
 
     fn sized(object_id: u64, sequence: u64, size: u64, at_ms: i64) -> Object {
         Object {
@@ -414,6 +546,8 @@ mod tests {
             last: sequence,
             oldest_ms: at_ms,
             newest_ms: at_ms,
+            lowest_stream: 0,
+            highest_stream: u64::MAX,
         }
     }
 
@@ -463,12 +597,38 @@ mod tests {
         assert_eq!(plan(&objects, &config), Some(2..6));
     }
 
-    struct Fixed(HashMap<u64, Retention>);
+    struct FixedPolicy(HashMap<u64, Retention>);
 
     #[async_trait]
-    impl Policy for Fixed {
+    impl RetentionPolicy for FixedPolicy {
         async fn retention(&self, stream_id: u64) -> Result<Retention, StreamError> {
-            Ok(*self.0.get(&stream_id).unwrap_or(&Retention::FOREVER))
+            Ok(*self.0.get(&stream_id).unwrap_or(&Retention::UNLIMITED))
+        }
+    }
+
+    /// A policy that can be changed, and that counts how often it is asked.
+    #[derive(Default)]
+    struct Watched {
+        retention: Mutex<HashMap<u64, Retention>>,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Watched {
+        fn set(&self, stream_id: u64, retention: Retention) {
+            self.retention.lock().unwrap().insert(stream_id, retention);
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl RetentionPolicy for Watched {
+        async fn retention(&self, stream_id: u64) -> Result<Retention, StreamError> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let retention = self.retention.lock().unwrap();
+            Ok(*retention.get(&stream_id).unwrap_or(&Retention::UNLIMITED))
         }
     }
 
@@ -485,7 +645,14 @@ mod tests {
         let storage = Arc::new(MemoryObjectStorage::new(0));
         let shared: Arc<dyn ObjectStorage> = storage.clone();
         let shards = Shards::new(manifest.clone(), Arc::new(Readers::new(shared, usize::MAX)));
-        let shard = shards.adopt(SHARD, manifest.assign(SHARD)).await.unwrap();
+        let shard = shards
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: manifest.assign(SHARD),
+            }])
+            .await
+            .unwrap()
+            .remove(0);
         Fixture {
             manifest,
             storage,
@@ -526,12 +693,14 @@ mod tests {
             }
             writer.close().await.unwrap();
             self.shard
-                .upload(Written {
+                .upload(NewObject {
                     object_id,
                     size: writer.size(),
                     attributes: ObjectAttributes::default(),
                     oldest_ms: at_ms,
                     newest_ms: at_ms,
+                    lowest_stream: streams.iter().map(|stream| stream.0).min().unwrap_or(0),
+                    highest_stream: streams.iter().map(|stream| stream.0).max().unwrap_or(0),
                 })
                 .await
                 .unwrap();
@@ -542,9 +711,24 @@ mod tests {
             let storage: Arc<dyn ObjectStorage> = self.storage.clone();
             Compactor::new(
                 storage,
-                Arc::new(Fixed(retention.iter().copied().collect())),
+                Arc::new(FixedPolicy(retention.iter().copied().collect())),
                 CompactConfig::default(),
             )
+        }
+
+        fn watched(
+            &self,
+            expire_changed_ms: i64,
+            expire_unchanged_ms: i64,
+        ) -> (Compactor, Arc<Watched>) {
+            let storage: Arc<dyn ObjectStorage> = self.storage.clone();
+            let policy = Arc::new(Watched::default());
+            let config = CompactConfig {
+                expire_changed_ms,
+                expire_unchanged_ms,
+                ..CompactConfig::default()
+            };
+            (Compactor::new(storage, policy.clone(), config), policy)
         }
 
         fn ids(&self) -> Vec<u64> {
@@ -599,7 +783,10 @@ mod tests {
         assert_eq!((objects[0].first, objects[0].last), (0, 3));
         assert_eq!(f.readable(5, 0).await, Some((0, 12)));
         assert_eq!(f.readable(9, 0).await, Some((0, 4)));
-        assert_eq!(f.manifest.load(SHARD).await.unwrap().objects, *objects);
+        assert_eq!(
+            f.manifest.load(&[SHARD]).await.unwrap().remove(0).objects,
+            *objects
+        );
 
         let mut dropped = f.manifest.removed(i64::MAX, 10).await.unwrap();
         dropped.sort_unstable();
@@ -635,7 +822,7 @@ mod tests {
         let mut f = fixture().await;
         f.upload(&[(5, 0, 4), (9, 0, 4)], 0).await;
         f.upload(&[(9, 4, 8)], 10 * HOUR).await;
-        let age = Retention::Kept {
+        let age = Retention::Limits {
             age_ms: Some(u64::try_from(HOUR).unwrap()),
             bytes: None,
         };
@@ -655,11 +842,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shard_that_did_not_change_gets_no_expire_pass_until_an_age_limit_is_due() {
+        let mut f = fixture().await;
+        f.upload(&[(5, 0, 4)], 0).await;
+        f.upload(&[(5, 4, 8)], 5 * HOUR).await;
+        let (compactor, policy) = f.watched(i64::MAX, i64::MAX);
+        policy.set(
+            5,
+            Retention::Limits {
+                age_ms: Some(u64::try_from(10 * HOUR).unwrap()),
+                bytes: None,
+            },
+        );
+
+        assert_eq!(compactor.expire(&f.shard, HOUR).await.unwrap(), 0);
+        let asked = policy.asked();
+        assert!(asked > 0);
+
+        assert_eq!(compactor.expire(&f.shard, 10 * HOUR).await.unwrap(), 0);
+        assert_eq!(policy.asked(), asked);
+
+        assert_eq!(compactor.expire(&f.shard, 10 * HOUR + 1).await.unwrap(), 1);
+        assert_eq!(f.shard.index().start(5).await.unwrap(), Some(4));
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_changed_gets_its_next_expire_pass_after_the_interval() {
+        let mut f = fixture().await;
+        f.upload(&[(5, 0, 4)], 0).await;
+        let (compactor, policy) = f.watched(MINUTE, i64::MAX);
+        compactor.expire(&f.shard, 0).await.unwrap();
+        let asked = policy.asked();
+
+        f.upload(&[(5, 4, 8)], 0).await;
+        compactor.expire(&f.shard, MINUTE - 1).await.unwrap();
+        assert_eq!(policy.asked(), asked);
+
+        compactor.expire(&f.shard, MINUTE).await.unwrap();
+        let after_upload = policy.asked();
+        assert!(after_upload > asked);
+
+        f.shard.trim(5, 4).await.unwrap();
+        assert_eq!(compactor.expire(&f.shard, MINUTE + 1).await.unwrap(), 0);
+        assert_eq!(policy.asked(), after_upload);
+
+        assert_eq!(compactor.expire(&f.shard, 2 * MINUTE).await.unwrap(), 1);
+        assert_eq!(f.shard.index().start(5).await.unwrap(), Some(4));
+    }
+
+    #[tokio::test]
+    async fn a_change_of_the_policy_is_noticed_at_the_next_expire_pass_over_an_unchanged_shard() {
+        let mut f = fixture().await;
+        f.upload(&[(5, 0, 4)], 0).await;
+        let (compactor, policy) = f.watched(i64::MAX, HOUR);
+        assert_eq!(compactor.expire(&f.shard, 0).await.unwrap(), 0);
+
+        policy.set(5, Retention::Deleted);
+
+        assert_eq!(compactor.expire(&f.shard, HOUR - 1).await.unwrap(), 0);
+        assert_eq!(f.ids().len(), 1);
+
+        assert_eq!(compactor.expire(&f.shard, HOUR).await.unwrap(), 1);
+        assert!(f.ids().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_deleted_stream_is_dropped_whole() {
         let mut f = fixture().await;
         f.upload(&[(5, 0, 4)], 0).await;
         f.upload(&[(5, 4, 8), (9, 0, 1)], 0).await;
-        let compactor = f.compactor(&[(5, Retention::Gone)]);
+        let compactor = f.compactor(&[(5, Retention::Deleted)]);
 
         assert_eq!(compactor.expire(&f.shard, 0).await.unwrap(), 2);
         assert_eq!(f.shard.index().end(5).await.unwrap(), None);
@@ -681,7 +933,15 @@ mod tests {
         assert_eq!(f.readable(5, 8).await, Some((8, 10)));
         assert_eq!(f.readable(9, 0).await, Some((0, 1)));
         assert_eq!(f.shard.trimmed(5), None);
-        assert!(f.manifest.load(SHARD).await.unwrap().trims.is_empty());
+        assert!(
+            f.manifest
+                .load(&[SHARD])
+                .await
+                .unwrap()
+                .remove(0)
+                .trims
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -696,17 +956,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_byte_budget_keeps_only_the_newest_blocks() {
+    async fn a_byte_limit_keeps_only_the_newest_blocks() {
         let mut f = fixture().await;
         f.upload(&[(5, 0, 20)], 0).await;
         f.upload(&[(5, 20, 22)], 0).await;
         let newest = f.shard.index().objects()[1].size;
-        let budget = Retention::Kept {
+        let limits = Retention::Limits {
             age_ms: None,
             bytes: Some(newest / 2),
         };
 
-        let compactor = f.compactor(&[(5, budget)]);
+        let compactor = f.compactor(&[(5, limits)]);
         assert_eq!(compactor.expire(&f.shard, 0).await.unwrap(), 1);
         let start = f.shard.index().start(5).await.unwrap().unwrap();
         assert!(start >= 20, "start {start}");
@@ -719,7 +979,7 @@ mod tests {
         let mut f = fixture().await;
         f.upload(&[(5, 0, 1), (9, 0, 20)], 0).await;
         let before = f.ids();
-        let compactor = f.compactor(&[(5, Retention::Gone)]);
+        let compactor = f.compactor(&[(5, Retention::Deleted)]);
 
         assert_eq!(compactor.expire(&f.shard, 0).await.unwrap(), 0);
         assert_eq!(f.ids(), before);
@@ -732,7 +992,7 @@ mod tests {
             f.upload(&[(5, round, round + 1)], 0).await;
         }
         let before = f.ids();
-        f.shards.release(SHARD);
+        f.shards.release(SHARD).unwrap();
 
         let refused = f.compactor(&[]).compact(&f.shard, 0).await;
         assert!(matches!(refused, Err(StreamError::NotServed { .. })));

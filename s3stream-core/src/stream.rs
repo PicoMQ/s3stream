@@ -4,10 +4,11 @@
 //! appends are durable, and turns record batches into their encoded form
 //! once.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use tokio::sync::Notify;
 
 use s3stream_codec::StreamRecordBatch;
@@ -21,11 +22,12 @@ use crate::context::{AppendContext, FetchContext};
 use crate::shard::{Extent, Shard};
 use crate::storage::Storage;
 
-/// `(base_offset, record_count, durability)` from a synchronous append
-/// admission ([`S3Stream::admit_append`]).
+/// `(base_offset, record_count, stored payload, durability)` from a
+/// synchronous append admission ([`S3Stream::admit_append`]).
 type AdmittedAppend = (
     u64,
     u32,
+    Bytes,
     futures::future::BoxFuture<'static, Result<(), StreamError>>,
 );
 
@@ -48,6 +50,10 @@ impl InflightTracker {
         InflightGuard {
             tracker: Arc::clone(self),
         }
+    }
+
+    fn idle(&self) -> bool {
+        self.count.load(Ordering::Acquire) == 0
     }
 
     async fn wait_idle(&self) {
@@ -75,6 +81,9 @@ impl Drop for InflightGuard {
 }
 
 pub struct S3Stream {
+    /// The handle itself, so `append` can make its append the same way
+    /// `submit_append` does.
+    this: Weak<S3Stream>,
     shard: Arc<Shard>,
     stream_id: u64,
     /// Where the stream ended when this handle was made. Its start, while
@@ -83,9 +92,36 @@ pub struct S3Stream {
     next_offset: AtomicU64,
     confirm_offset: AtomicU64,
     stopped: AtomicBool,
+    /// Woken when the confirm offset moves or the handle stops.
+    progress: tokio::sync::Notify,
     storage: Arc<dyn Storage>,
     pending_appends: Arc<InflightTracker>,
     append_lock: std::sync::Mutex<()>,
+    start_offset: std::sync::Mutex<Option<StartOffset>>,
+}
+
+/// Where a stream starts in its shard's objects, and what the shard's
+/// object list looked like when that was worked out: how many removals it
+/// had seen and the sequence its next upload takes.
+///
+/// | answer    | an object is added | an object is removed |
+/// |-----------|--------------------|----------------------|
+/// | found     | holds              | looked for again     |
+/// | not found | looked for again   | looked for again     |
+///
+/// Uploads only add newer records, so a start that was found stays. A
+/// stream that no object holds yet stays that way until one is added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartOffset {
+    removals: u64,
+    next: u64,
+    offset: Option<u64>,
+}
+
+impl StartOffset {
+    fn valid(&self, removals: u64, next: u64) -> bool {
+        self.removals == removals && (self.offset.is_some() || self.next == next)
+    }
 }
 
 impl S3Stream {
@@ -95,18 +131,46 @@ impl S3Stream {
         stream_id: u64,
         next_offset: u64,
         storage: Arc<dyn Storage>,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             shard,
             stream_id,
             origin: next_offset,
             next_offset: AtomicU64::new(next_offset),
             confirm_offset: AtomicU64::new(next_offset),
             stopped: AtomicBool::new(false),
+            progress: tokio::sync::Notify::new(),
             storage,
             pending_appends: Arc::new(InflightTracker::new()),
             append_lock: std::sync::Mutex::new(()),
+            start_offset: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Whether this handle writes to that shard, as it is served now.
+    pub fn serves(&self, shard: &Arc<Shard>) -> bool {
+        Arc::ptr_eq(&self.shard, shard)
+    }
+
+    /// The offset of the stream's first record in the shard's objects.
+    async fn first_offset(&self) -> Result<Option<u64>, StreamError> {
+        let index = self.shard.index();
+        let (removals, next) = (index.removals(), index.next());
+        let known = *self.start_offset.lock().expect("start offset poisoned");
+        if let Some(known) = known
+            && known.valid(removals, next)
+        {
+            return Ok(known.offset);
         }
+
+        let offset = index.start(self.stream_id).await?;
+        *self.start_offset.lock().expect("start offset poisoned") = Some(StartOffset {
+            removals,
+            next,
+            offset,
+        });
+        Ok(offset)
     }
 
     /// Refuses appends and fetches from here on. A handle stops when its
@@ -114,14 +178,20 @@ impl S3Stream {
     /// failed append would leave a hole.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.progress.notify_waiters();
     }
 
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// Whether no append is in flight.
+    pub fn idle(&self) -> bool {
+        self.pending_appends.idle()
+    }
+
     /// Resolves once no append is in flight.
-    pub async fn settled(&self) {
+    pub async fn wait_idle(&self) {
         self.pending_appends.wait_idle().await;
     }
 
@@ -139,7 +209,7 @@ impl S3Stream {
         context: AppendContext,
         batch: RecordBatch,
     ) -> Result<AdmittedAppend, StreamError> {
-        if self.stopped() {
+        if self.stopped() || !self.shard.serving() {
             return Err(self.closed());
         }
         let count = batch.count;
@@ -158,9 +228,10 @@ impl S3Stream {
             encoded_count,
             batch.payload,
         );
+        let payload = record.payload();
         let durable = self.storage.submit(context, record);
         drop(guard);
-        Ok((offset, count, durable))
+        Ok((offset, count, payload, durable))
     }
 
     fn complete_append(
@@ -173,6 +244,7 @@ impl S3Stream {
             Ok(()) => {
                 self.confirm_offset
                     .fetch_max(offset + u64::from(count), Ordering::AcqRel);
+                self.progress.notify_waiters();
                 Ok(AppendResult {
                     base_offset: offset,
                 })
@@ -214,9 +286,25 @@ impl Stream for S3Stream {
         self.next_offset.load(Ordering::Acquire)
     }
 
+    async fn durable(&self, offset: u64) -> Result<(), StreamError> {
+        loop {
+            let progress = self.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+
+            if self.confirm_offset() >= offset {
+                return Ok(());
+            }
+            if self.stopped() {
+                return Err(self.closed());
+            }
+            progress.await;
+        }
+    }
+
     async fn start_offset(&self) -> Result<u64, StreamError> {
-        let held = self.shard.index().start(self.stream_id).await?;
-        let start = held.unwrap_or(self.origin);
+        let first = self.first_offset().await?;
+        let start = first.unwrap_or(self.origin);
         Ok(start.max(self.shard.trimmed(self.stream_id).unwrap_or(0)))
     }
 
@@ -242,15 +330,8 @@ impl Stream for S3Stream {
         context: AppendContext,
         batch: RecordBatch,
     ) -> Result<AppendResult, StreamError> {
-        let start = std::time::Instant::now();
-        let _guard = self.pending_appends.begin();
-        let (offset, count, durable) = self.admit_append(context, batch)?;
-        let result = self.complete_append(offset, count, durable.await);
-        crate::metrics::record_operation_latency(
-            crate::metrics::S3Operation::AppendStream,
-            start.elapsed().as_nanos() as i64,
-        );
-        result
+        let this = self.this.upgrade().ok_or_else(|| self.closed())?;
+        this.submit_append(context, batch)?.durable().await
     }
 
     fn submit_append(
@@ -260,7 +341,7 @@ impl Stream for S3Stream {
     ) -> Result<PendingAppend, StreamError> {
         let start = std::time::Instant::now();
         let guard = self.pending_appends.begin();
-        let (offset, count, durable) = self.admit_append(context, batch)?;
+        let (offset, count, payload, durable) = self.admit_append(context, batch)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let this = Arc::clone(&self);
         tokio::spawn(async move {
@@ -275,7 +356,7 @@ impl Stream for S3Stream {
             // already ran, which is the part that must not be lost.
             let _ = tx.send(outcome);
         });
-        Ok(PendingAppend::new(offset, rx))
+        Ok(PendingAppend::new(offset, payload, rx))
     }
 
     async fn fetch(
@@ -346,26 +427,42 @@ impl Stream for S3Stream {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
 
-    use bytes::Bytes;
     use s3stream_object::{MemoryObjectStorage, ObjectStorage};
 
     use super::*;
-    use crate::shard::{MemoryManifest, Readers, Shards};
+    use crate::cache::log_cache::Scope;
+    use crate::shard::{MemoryManifest, Readers, ShardEpoch, Shards};
     use crate::storage::ReadDataBlock;
 
     const SHARD: u64 = 4;
     const STREAM: u64 = 9;
 
-    /// Keeps every submitted record and answers reads from them.
+    /// Keeps every submitted record and answers reads from them. A held
+    /// record is durable only once it is let go.
     #[derive(Default)]
-    struct Kept {
+    struct MemoryStorage {
         records: Mutex<Vec<StreamRecordBatch>>,
         failing: AtomicBool,
+        holding: AtomicBool,
+        held: Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), StreamError>>>>,
+    }
+
+    impl MemoryStorage {
+        fn let_go(&self, failed: bool) {
+            for held in self.held.lock().unwrap().drain(..) {
+                let result = match failed {
+                    true => Err(StreamError::Unexpected("wal closed".into())),
+                    false => Ok(()),
+                };
+                let _ = held.send(result);
+            }
+        }
     }
 
     #[async_trait]
-    impl Storage for Kept {
+    impl Storage for MemoryStorage {
         async fn startup(&self) -> Result<(), StreamError> {
             Ok(())
         }
@@ -385,6 +482,11 @@ mod tests {
                 return Box::pin(async { Err(StreamError::Unexpected("wal closed".into())) });
             }
             self.records.lock().unwrap().push(record);
+            if self.holding.load(Ordering::Acquire) {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.held.lock().unwrap().push(tx);
+                return Box::pin(async move { rx.await.unwrap_or(Ok(())) });
+            }
             Box::pin(async { Ok(()) })
         }
 
@@ -412,20 +514,31 @@ mod tests {
             })
         }
 
-        async fn force_upload(&self, _stream_id: u64) -> Result<(), StreamError> {
+        async fn force_upload(&self, _scope: Scope) -> Result<(), StreamError> {
             Ok(())
+        }
+
+        fn has_uncommitted(&self, _scope: Scope) -> bool {
+            false
         }
     }
 
-    async fn stream(storage: &Arc<Kept>, next_offset: u64) -> Arc<S3Stream> {
+    async fn stream(storage: &Arc<MemoryStorage>, next_offset: u64) -> Arc<S3Stream> {
         let manifest = Arc::new(MemoryManifest::new());
         let objects: Arc<dyn ObjectStorage> = Arc::new(MemoryObjectStorage::new(0));
         let shards = Shards::new(
             manifest.clone(),
             Arc::new(Readers::new(objects, usize::MAX)),
         );
-        let shard = shards.adopt(SHARD, manifest.assign(SHARD)).await.unwrap();
-        Arc::new(S3Stream::new(shard, STREAM, next_offset, storage.clone()))
+        let shard = shards
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: manifest.assign(SHARD),
+            }])
+            .await
+            .unwrap()
+            .remove(0);
+        S3Stream::new(shard, STREAM, next_offset, storage.clone())
     }
 
     fn batch(count: u32) -> RecordBatch {
@@ -433,8 +546,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pending_append_hands_out_the_payload_in_the_stored_records_buffer() {
+        let storage = Arc::new(MemoryStorage::default());
+        let stream = stream(&storage, 0).await;
+
+        let pending = stream
+            .clone()
+            .submit_append(AppendContext::default(), batch(1))
+            .unwrap();
+        let payload = pending.payload();
+        pending.durable().await.unwrap();
+
+        let stored = storage.records.lock().unwrap()[0].encoded();
+        let buffer = stored.as_ptr_range();
+        assert_eq!(payload.as_ref(), b"payload");
+        assert!(buffer.contains(&payload.as_ptr()));
+    }
+
+    #[tokio::test]
     async fn appends_continue_where_the_stream_ended() {
-        let storage = Arc::new(Kept::default());
+        let storage = Arc::new(MemoryStorage::default());
         let stream = stream(&storage, 7).await;
         assert_eq!(stream.start_offset().await.unwrap(), 7);
 
@@ -452,7 +583,7 @@ mod tests {
 
     #[tokio::test]
     async fn submitted_appends_take_offsets_in_call_order() {
-        let storage = Arc::new(Kept::default());
+        let storage = Arc::new(MemoryStorage::default());
         let stream = stream(&storage, 0).await;
 
         let pending: Vec<PendingAppend> = (0..5)
@@ -468,13 +599,72 @@ mod tests {
         for append in pending {
             append.durable().await.unwrap();
         }
-        stream.settled().await;
+        stream.wait_idle().await;
         assert_eq!(stream.confirm_offset(), 5);
     }
 
     #[tokio::test]
+    async fn an_append_whose_caller_stopped_waiting_still_counts_as_in_flight() {
+        let storage = Arc::new(MemoryStorage::default());
+        let stream = stream(&storage, 0).await;
+        storage.holding.store(true, Ordering::Release);
+
+        let append = stream.append(AppendContext::default(), batch(1));
+        let abandoned = tokio::time::timeout(Duration::from_millis(20), append).await;
+        assert!(abandoned.is_err());
+        assert!(!stream.idle(), "the record is still on its way");
+
+        storage.let_go(false);
+        stream.wait_idle().await;
+        assert_eq!(stream.confirm_offset(), 1);
+    }
+
+    #[tokio::test]
+    async fn durable_waits_for_what_was_submitted_before_it() {
+        let storage = Arc::new(MemoryStorage::default());
+        let stream = stream(&storage, 0).await;
+        storage.holding.store(true, Ordering::Release);
+        let _pending = stream
+            .clone()
+            .submit_append(AppendContext::default(), batch(3))
+            .unwrap();
+
+        let mut durable = std::pin::pin!(stream.durable(3));
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut durable).await;
+        assert!(early.is_err(), "not durable while the append is held");
+
+        storage.let_go(false);
+        durable.await.unwrap();
+        assert!(stream.durable(2).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn durable_fails_when_an_append_before_it_fails() {
+        let storage = Arc::new(MemoryStorage::default());
+        let stream = stream(&storage, 0).await;
+        storage.holding.store(true, Ordering::Release);
+        let _pending = stream
+            .clone()
+            .submit_append(AppendContext::default(), batch(1))
+            .unwrap();
+        let durable = tokio::spawn({
+            let stream = stream.clone();
+            async move { stream.durable(1).await }
+        });
+        tokio::task::yield_now().await;
+
+        storage.let_go(true);
+
+        let answer = tokio::time::timeout(Duration::from_secs(1), durable)
+            .await
+            .expect("answered once the append failed")
+            .unwrap();
+        assert!(matches!(answer, Err(StreamError::Closed { .. })));
+    }
+
+    #[tokio::test]
     async fn a_failed_append_stops_the_stream() {
-        let storage = Arc::new(Kept::default());
+        let storage = Arc::new(MemoryStorage::default());
         let stream = stream(&storage, 0).await;
         stream
             .append(AppendContext::default(), batch(1))
@@ -504,9 +694,30 @@ mod tests {
         assert_eq!(stream.confirm_offset(), 1);
     }
 
+    #[test]
+    fn a_start_is_looked_for_again_only_when_the_objects_changed_in_a_way_that_matters() {
+        let found = StartOffset {
+            removals: 2,
+            next: 7,
+            offset: Some(40),
+        };
+        let not_found = StartOffset {
+            offset: None,
+            ..found
+        };
+
+        assert!(found.valid(2, 7));
+        assert!(found.valid(2, 9), "an added object leaves a found start");
+        assert!(!found.valid(3, 7), "a removed object may have held it");
+
+        assert!(not_found.valid(2, 7), "nothing changed, still not found");
+        assert!(!not_found.valid(2, 9), "the added object may hold it");
+        assert!(!not_found.valid(3, 7));
+    }
+
     #[tokio::test]
     async fn a_trim_moves_the_start_and_refuses_reads_below_it() {
-        let storage = Arc::new(Kept::default());
+        let storage = Arc::new(MemoryStorage::default());
         let stream = stream(&storage, 0).await;
         for _ in 0..6 {
             stream
@@ -537,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_fetch_stays_within_what_the_stream_holds() {
-        let storage = Arc::new(Kept::default());
+        let storage = Arc::new(MemoryStorage::default());
         let stream = stream(&storage, 7).await;
         stream
             .append(AppendContext::default(), batch(3))

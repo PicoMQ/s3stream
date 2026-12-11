@@ -274,6 +274,18 @@ impl WriteAheadLog for ObjectWalService {
         tracing::info!(?offset, "trim S3 WAL");
         self.writer.trim(offset).await
     }
+
+    fn buffered_bytes(&self) -> u64 {
+        self.writer.buffered_bytes()
+    }
+
+    fn max_buffered_bytes(&self) -> u64 {
+        self.config.max_unflushed_bytes
+    }
+
+    fn uploads(&self) -> usize {
+        self.writer.uploads()
+    }
 }
 
 #[cfg(test)]

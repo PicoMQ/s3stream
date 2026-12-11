@@ -25,6 +25,10 @@ pub struct ObjectWalConfig {
     pub batch_interval: Duration,
     /// Seal + upload a batch at this size. Default 8 MiB.
     pub max_bytes_in_batch: u64,
+    /// A batch that reaches its size is not sealed sooner than this after
+    /// the batch before it. It keeps filling until then. Default 0, which
+    /// seals a full batch at once.
+    pub min_batch_interval: Duration,
     /// Cap on unconfirmed bytes. Appends beyond it fail OverCapacity. Default 1 GiB.
     pub max_unflushed_bytes: u64,
     /// Max concurrent WAL object PUTs. Default 50 (min 1).
@@ -49,6 +53,7 @@ impl ObjectWalConfig {
             wal_type: String::new(),
             batch_interval: Duration::from_millis(250),
             max_bytes_in_batch: 8 * 1024 * 1024,
+            min_batch_interval: Duration::ZERO,
             max_unflushed_bytes: 1024 * 1024 * 1024,
             max_inflight_upload_count: 50,
             readahead_data_size: 100 * 1024 * 1024,
@@ -57,8 +62,8 @@ impl ObjectWalConfig {
     }
 
     /// Parse defaults + overrides from the IdURI extension params (`batchInterval`,
-    /// `maxBytesInBatch`, `maxUnflushedBytes`, `maxInflightUploadCount`,
-    /// `StringUtils.isNumeric` guard.
+    /// `maxBytesInBatch`, `minBatchInterval`, `maxUnflushedBytes`, `maxInflightUploadCount`).
+    /// A value that is not a number is ignored and the default stays.
     ///
     /// Like [`Self::from_uri`], but an empty URI means "all defaults".
     ///
@@ -89,6 +94,12 @@ impl ObjectWalConfig {
             .and_then(numeric::<u64>)
         {
             config.max_bytes_in_batch = v;
+        }
+        if let Some(v) = parsed
+            .extension_str("minBatchInterval")
+            .and_then(numeric::<u64>)
+        {
+            config.min_batch_interval = Duration::from_millis(v);
         }
         if let Some(v) = parsed
             .extension_str("maxUnflushedBytes")

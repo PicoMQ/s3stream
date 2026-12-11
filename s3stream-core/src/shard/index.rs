@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
 use s3stream_object::{DataBlockIndex, IndexBlock, ObjectReader, ObjectStorage, S3ObjectMetadata};
 
-use crate::api::StreamError;
+use crate::api::{Budget, StreamError};
 use crate::shard::manifest::{Change, Object, apply};
 
 /// Readers of objects, each holding its object's index block once read.
@@ -14,11 +15,11 @@ use crate::shard::manifest::{Change, Object, apply};
 /// shard of an engine.
 pub struct Readers {
     storage: Arc<dyn ObjectStorage>,
-    budget: usize,
-    held: Mutex<Held>,
+    limit: usize,
+    cache: Mutex<Cache>,
 }
 
-struct Held {
+struct Cache {
     readers: LruCache<u64, Entry>,
     bytes: usize,
 }
@@ -29,11 +30,19 @@ struct Entry {
 }
 
 impl Readers {
-    pub fn new(storage: Arc<dyn ObjectStorage>, budget: usize) -> Self {
+    /// The bytes of index blocks held, against the cache's size.
+    pub fn budget(&self) -> Budget {
+        Budget {
+            used: self.cache.lock().expect("readers poisoned").bytes as u64,
+            limit: self.limit as u64,
+        }
+    }
+
+    pub fn new(storage: Arc<dyn ObjectStorage>, limit: usize) -> Self {
         Self {
             storage,
-            budget,
-            held: Mutex::new(Held {
+            limit,
+            cache: Mutex::new(Cache {
                 readers: LruCache::unbounded(),
                 bytes: 0,
             }),
@@ -44,24 +53,24 @@ impl Readers {
     pub async fn open(&self, object: &Object) -> Result<Arc<ObjectReader>, StreamError> {
         let reader = self.reader(object);
         reader.basic_object_info().await?;
-        self.weigh(object.object_id, &reader);
+        self.account(object.object_id, &reader);
         Ok(reader)
     }
 
-    pub fn forget(&self, object_id: u64) {
-        let mut held = self.held.lock().expect("readers poisoned");
-        if let Some(entry) = held.readers.pop(&object_id) {
-            held.bytes -= entry.bytes;
+    pub fn remove(&self, object_id: u64) {
+        let mut cache = self.cache.lock().expect("readers poisoned");
+        if let Some(entry) = cache.readers.pop(&object_id) {
+            cache.bytes -= entry.bytes;
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.held.lock().expect("readers poisoned").bytes
+        self.cache.lock().expect("readers poisoned").bytes
     }
 
     fn reader(&self, object: &Object) -> Arc<ObjectReader> {
-        let mut held = self.held.lock().expect("readers poisoned");
-        if let Some(entry) = held.readers.get(&object.object_id) {
+        let mut cache = self.cache.lock().expect("readers poisoned");
+        if let Some(entry) = cache.readers.get(&object.object_id) {
             return entry.reader.clone();
         }
 
@@ -71,7 +80,7 @@ impl Readers {
             attributes: object.attributes,
         };
         let reader = Arc::new(ObjectReader::new(metadata, self.storage.clone()));
-        held.readers.put(
+        cache.readers.put(
             object.object_id,
             Entry {
                 reader: reader.clone(),
@@ -81,9 +90,9 @@ impl Readers {
         reader
     }
 
-    fn weigh(&self, object_id: u64, reader: &Arc<ObjectReader>) {
-        let mut held = self.held.lock().expect("readers poisoned");
-        let Some(entry) = held.readers.peek_mut(&object_id) else {
+    fn account(&self, object_id: u64, reader: &Arc<ObjectReader>) {
+        let mut cache = self.cache.lock().expect("readers poisoned");
+        let Some(entry) = cache.readers.peek_mut(&object_id) else {
             return;
         };
         if !Arc::ptr_eq(&entry.reader, reader) || entry.bytes != 0 {
@@ -91,12 +100,12 @@ impl Readers {
         }
 
         entry.bytes = reader.cached_index_bytes();
-        held.bytes += entry.bytes;
-        while held.bytes > self.budget && held.readers.len() > 1 {
-            let Some((_, evicted)) = held.readers.pop_lru() else {
+        cache.bytes += entry.bytes;
+        while cache.bytes > self.limit && cache.readers.len() > 1 {
+            let Some((_, evicted)) = cache.readers.pop_lru() else {
                 break;
             };
-            held.bytes -= evicted.bytes;
+            cache.bytes -= evicted.bytes;
         }
     }
 }
@@ -113,7 +122,7 @@ pub struct Extent {
 }
 
 /// Blocks of one object that hold part of a requested range.
-pub struct Located {
+pub struct ObjectBlocks {
     pub reader: Arc<ObjectReader>,
     pub blocks: Vec<DataBlockIndex>,
 }
@@ -126,6 +135,9 @@ pub struct Located {
 pub struct Index {
     readers: Arc<Readers>,
     objects: Mutex<Arc<Vec<Object>>>,
+    /// How many changes removed objects. Only those can move where a
+    /// stream starts: an upload adds newer records.
+    removals: AtomicU64,
 }
 
 impl Index {
@@ -143,11 +155,16 @@ impl Index {
         Ok(Self {
             readers,
             objects: Mutex::new(Arc::new(sorted)),
+            removals: AtomicU64::new(0),
         })
     }
 
     pub fn objects(&self) -> Arc<Vec<Object>> {
         self.objects.lock().expect("index poisoned").clone()
+    }
+
+    pub fn removals(&self) -> u64 {
+        self.removals.load(Ordering::Acquire)
     }
 
     /// The sequence number the shard's next upload takes.
@@ -160,10 +177,13 @@ impl Index {
         let mut next = objects.as_ref().clone();
         apply(&mut next, change)?;
         *objects = Arc::new(next);
+        if !change.removed.is_empty() {
+            self.removals.fetch_add(1, Ordering::AcqRel);
+        }
         drop(objects);
 
         for object_id in &change.removed {
-            self.readers.forget(*object_id);
+            self.readers.remove(*object_id);
         }
         Ok(())
     }
@@ -175,7 +195,12 @@ impl Index {
 
     /// The offset after the stream's last record, if the shard holds any.
     pub async fn end(&self, stream_id: u64) -> Result<Option<u64>, StreamError> {
-        for object in self.objects().iter().rev() {
+        for object in self
+            .objects()
+            .iter()
+            .rev()
+            .filter(|object| object.holds(stream_id))
+        {
             let reader = self.readers.open(object).await?;
             if let Some((_, end)) = extent(index_of(&reader).await?, stream_id) {
                 return Ok(Some(end));
@@ -186,7 +211,11 @@ impl Index {
 
     /// The offset of the stream's first record, if the shard holds any.
     pub async fn start(&self, stream_id: u64) -> Result<Option<u64>, StreamError> {
-        for object in self.objects().iter() {
+        for object in self
+            .objects()
+            .iter()
+            .filter(|object| object.holds(stream_id))
+        {
             let reader = self.readers.open(object).await?;
             if let Some((start, _)) = extent(index_of(&reader).await?, stream_id) {
                 return Ok(Some(start));
@@ -199,12 +228,14 @@ impl Index {
     /// first.
     pub async fn extents(&self, stream_id: u64) -> Result<Vec<Extent>, StreamError> {
         let mut extents = Vec::new();
-        for object in self.objects().iter() {
+        for object in self
+            .objects()
+            .iter()
+            .filter(|object| object.holds(stream_id))
+        {
             let reader = self.readers.open(object).await?;
-            let entries = index_of(&reader).await?.entries();
-            let mut blocks = entries
+            let mut blocks = blocks_of(index_of(&reader).await?, stream_id)
                 .iter()
-                .filter(|entry| entry.stream_id == stream_id)
                 .peekable();
             let Some(first) = blocks.peek() else {
                 continue;
@@ -249,11 +280,17 @@ impl Index {
     /// The bytes the stream takes up in the shard's objects.
     pub async fn size(&self, stream_id: u64) -> Result<u64, StreamError> {
         let mut bytes = 0u64;
-        for object in self.objects().iter() {
+        for object in self
+            .objects()
+            .iter()
+            .filter(|object| object.holds(stream_id))
+        {
             let reader = self.readers.open(object).await?;
-            let entries = index_of(&reader).await?.entries();
-            let blocks = entries.iter().filter(|entry| entry.stream_id == stream_id);
-            bytes += blocks.map(|block| u64::from(block.size)).sum::<u64>();
+            let blocks = blocks_of(index_of(&reader).await?, stream_id);
+            bytes += blocks
+                .iter()
+                .map(|block| u64::from(block.size))
+                .sum::<u64>();
         }
         Ok(bytes)
     }
@@ -266,7 +303,8 @@ impl Index {
         sequence: u64,
     ) -> Result<Option<u64>, StreamError> {
         let objects = self.objects();
-        for object in objects.iter().filter(|object| object.first > sequence) {
+        let later = objects.iter().filter(|object| object.first > sequence);
+        for object in later.filter(|object| object.holds(stream_id)) {
             let reader = self.readers.open(object).await?;
             if let Some((start, _)) = extent(index_of(&reader).await?, stream_id) {
                 return Ok(Some(start));
@@ -279,14 +317,18 @@ impl Index {
     /// `bytes`. Everything below it is beyond that budget. `None` while the
     /// stream holds less than `bytes`.
     pub async fn cutoff(&self, stream_id: u64, bytes: u64) -> Result<Option<u64>, StreamError> {
-        let mut held = 0u64;
-        for object in self.objects().iter().rev() {
+        let mut total = 0u64;
+        for object in self
+            .objects()
+            .iter()
+            .rev()
+            .filter(|object| object.holds(stream_id))
+        {
             let reader = self.readers.open(object).await?;
-            let entries = index_of(&reader).await?.entries();
-            let blocks = entries.iter().filter(|entry| entry.stream_id == stream_id);
-            for block in blocks.rev() {
-                held = held.saturating_add(u64::from(block.size));
-                if held >= bytes {
+            let blocks = blocks_of(index_of(&reader).await?, stream_id);
+            for block in blocks.iter().rev() {
+                total = total.saturating_add(u64::from(block.size));
+                if total >= bytes {
                     return Ok(Some(block.start_offset));
                 }
             }
@@ -303,11 +345,15 @@ impl Index {
         start_offset: u64,
         end_offset: u64,
         max_bytes: usize,
-    ) -> Result<Vec<Located>, StreamError> {
+    ) -> Result<Vec<ObjectBlocks>, StreamError> {
         let objects = self.objects();
         let mut holders = Vec::new();
         let mut covered = false;
-        for object in objects.iter().rev() {
+        for object in objects
+            .iter()
+            .rev()
+            .filter(|object| object.holds(stream_id))
+        {
             let reader = self.readers.open(object).await?;
             let Some((start, end)) = extent(index_of(&reader).await?, stream_id) else {
                 continue;
@@ -337,7 +383,7 @@ impl Index {
             }
             next_offset = found.next_start_offset;
             budget = found.next_max_bytes;
-            located.push(Located {
+            located.push(ObjectBlocks {
                 reader,
                 blocks: found.blocks,
             });
@@ -353,15 +399,19 @@ async fn index_of(reader: &ObjectReader) -> Result<&IndexBlock, StreamError> {
     Ok(&reader.basic_object_info().await?.index_block)
 }
 
-/// The first and one past the last offset of a stream in an index block.
-fn extent(index: &IndexBlock, stream_id: u64) -> Option<(u64, u64)> {
+/// The stream's blocks in an index block, in offset order. Entries are
+/// sorted by stream, so they are found by two binary searches.
+pub(crate) fn blocks_of(index: &IndexBlock, stream_id: u64) -> &[DataBlockIndex] {
     let entries = index.entries();
     let from = entries.partition_point(|entry| entry.stream_id < stream_id);
     let to = entries.partition_point(|entry| entry.stream_id <= stream_id);
-    if from == to {
-        return None;
-    }
-    Some((entries[from].start_offset, entries[to - 1].end_offset()))
+    &entries[from..to]
+}
+
+/// The first and one past the last offset of a stream in an index block.
+fn extent(index: &IndexBlock, stream_id: u64) -> Option<(u64, u64)> {
+    let blocks = blocks_of(index, stream_id);
+    Some((blocks.first()?.start_offset, blocks.last()?.end_offset()))
 }
 
 #[cfg(test)]
@@ -417,11 +467,13 @@ mod tests {
         Object {
             object_id,
             size: writer.size(),
-            attributes: ObjectAttributes::new(writer.bucket_id(), false, false),
+            attributes: ObjectAttributes::new(writer.bucket_id()),
             first,
             last,
             oldest_ms: 0,
             newest_ms: 0,
+            lowest_stream: records.keys().next().copied().unwrap_or(0),
+            highest_stream: records.keys().next_back().copied().unwrap_or(0),
         }
     }
 
@@ -441,12 +493,39 @@ mod tests {
         records
     }
 
-    fn span(located: &[Located]) -> Vec<(u64, u64)> {
+    fn span(located: &[ObjectBlocks]) -> Vec<(u64, u64)> {
         located
             .iter()
             .flat_map(|located| &located.blocks)
             .map(|block| (block.start_offset, block.end_offset()))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stream_outside_an_objects_range_is_looked_up_without_reading_it() {
+        let storage = Arc::new(MemoryObjectStorage::new(0));
+        let unwritten = |object_id: u64, lowest_stream: u64, highest_stream: u64| Object {
+            object_id,
+            size: 1,
+            attributes: ObjectAttributes::new(0),
+            first: object_id,
+            last: object_id,
+            oldest_ms: 0,
+            newest_ms: 0,
+            lowest_stream,
+            highest_stream,
+        };
+        let objects = vec![unwritten(1, 3, 5), unwritten(2, 5, 8)];
+        let index = index(&storage, usize::MAX, objects);
+
+        assert_eq!(index.end(9).await.unwrap(), None);
+        assert_eq!(index.start(9).await.unwrap(), None);
+        assert_eq!(index.start_after(9, 0).await.unwrap(), None);
+        assert!(index.extents(9).await.unwrap().is_empty());
+        assert_eq!(index.size(9).await.unwrap(), 0);
+        assert_eq!(index.cutoff(9, 1).await.unwrap(), None);
+        assert!(index.locate(9, 0, 1, usize::MAX).await.unwrap().is_empty());
+        assert!(index.end(4).await.is_err(), "an object in range is read");
     }
 
     #[tokio::test]

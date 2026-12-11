@@ -10,9 +10,11 @@ pub mod config;
 use std::sync::Arc;
 use std::time::Duration;
 
+use s3stream_core::cache::block_cache::S3BlockCache;
 use s3stream_core::cache::blockcache::StreamReaders;
 use s3stream_core::failover::WalRecover;
-use s3stream_core::shard::{CompactConfig, Compactor, KeepAll, Readers, Shards, sweep};
+use s3stream_core::shard::{CompactConfig, Compactor, Readers, Shards, Unlimited, sweep};
+pub use s3stream_core::storage::path::{Adaptive, Always, WritePath, WritePolicy};
 use s3stream_core::storage::s3_storage::{LogStorageFailureHandler, S3Storage, S3StorageConfig};
 use s3stream_core::stream_client::S3StreamClient;
 use s3stream_core::throttle::build_network_limiters;
@@ -23,14 +25,18 @@ use s3stream_wal::WriteAheadLog;
 pub use config::{Config, NetworkBandwidthMode};
 
 pub use s3stream_codec::StreamRecordBatch;
-pub use s3stream_core::api::{AppendResult, FetchResult, PendingAppend, RecordBatch, Stream};
+pub use s3stream_core::api::{
+    AppendResult, Budget, FetchResult, Memory, PendingAppend, RecordBatch, Stream,
+};
 pub use s3stream_core::context::{AppendContext, FetchContext};
 /// Metric names/labels (`kafka_stream_*`) and recording helpers. Hosts install a
 /// [`metrics`](https://docs.rs/metrics) recorder to export them.
 pub use s3stream_core::metrics;
 pub use s3stream_core::shard::{
-    Change, Extent, Loaded, Manifest, MemoryManifest, Object, Policy, Retention, Trim, apply,
+    Change, Extent, Manifest, MemoryManifest, Object, Retention, RetentionPolicy, ShardChange,
+    ShardContents, ShardEpoch, Trim, apply,
 };
+pub use s3stream_core::stream_client::OPEN_STREAM_BYTES;
 pub use s3stream_core::{
     DefaultFailoverFactory, Failover, FailoverFactory, FailoverRequest, FailoverResponse,
     StorageFailureHandler, StreamClient, StreamError as Error,
@@ -49,6 +55,8 @@ pub struct S3StreamEngine {
     storage: Arc<S3Storage>,
     failover: Arc<Failover>,
     shards: Arc<Shards>,
+    readers: Arc<Readers>,
+    block_cache: Arc<StreamReaders>,
     compactor: Arc<Compactor>,
     object_storage: Arc<dyn ObjectStorage>,
     compaction: Option<tokio::task::JoinHandle<()>>,
@@ -68,7 +76,7 @@ impl S3StreamEngine {
     /// Compacts every served shard once, now. Returns how many rewrites it
     /// made.
     pub async fn compact(&self) -> usize {
-        self.compactor.pass(&self.shards, now_ms()).await
+        self.compactor.run(&self.shards, now_ms()).await
     }
 
     /// Deletes the files of up to `limit` objects that were dropped from
@@ -77,6 +85,19 @@ impl S3StreamEngine {
     pub async fn sweep(&self, before_ms: i64, limit: usize) -> Result<usize, Error> {
         let manifest = self.shards.manifest();
         sweep(manifest.as_ref(), &*self.object_storage, before_ms, limit).await
+    }
+
+    /// What the engine holds in memory right now, by holder.
+    pub fn memory(&self) -> Memory {
+        Memory {
+            log_cache: self.storage.log_cache_budget(),
+            block_cache: self.block_cache.budget(),
+            index_cache: self.readers.budget(),
+            wal: self.storage.wal_budget(),
+            wal_uploads: self.storage.wal_uploads(),
+            open_streams: self.stream_client.open_streams(),
+            open_stream_count: self.stream_client.open_stream_count(),
+        }
     }
 
     /// Uploads what is buffered, then stops the storage pipeline and WAL.
@@ -104,7 +125,8 @@ pub struct S3StreamBuilder {
     object_storage: Option<Arc<dyn ObjectStorage>>,
     wal: Option<Arc<dyn WriteAheadLog>>,
     manifest: Option<Arc<dyn Manifest>>,
-    policy: Option<Arc<dyn Policy>>,
+    policy: Option<Arc<dyn RetentionPolicy>>,
+    write_policy: Option<Arc<dyn WritePolicy>>,
     failure_handler: Option<Arc<dyn StorageFailureHandler>>,
     failover_factory: Option<Arc<dyn FailoverFactory>>,
 }
@@ -117,6 +139,7 @@ impl S3StreamBuilder {
             wal: None,
             manifest: None,
             policy: None,
+            write_policy: None,
             failure_handler: None,
             failover_factory: None,
         }
@@ -140,8 +163,14 @@ impl S3StreamBuilder {
     }
 
     /// What compaction keeps (default: everything, forever).
-    pub fn policy(mut self, policy: Arc<dyn Policy>) -> Self {
+    pub fn policy(mut self, policy: Arc<dyn RetentionPolicy>) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// How each shard's appends are made durable (default: always the WAL).
+    pub fn write_policy(mut self, policy: Arc<dyn WritePolicy>) -> Self {
+        self.write_policy = Some(policy);
         self
     }
 
@@ -226,29 +255,34 @@ impl S3StreamBuilder {
 
         let index_cache_size = usize::try_from(config.index_cache_size).unwrap_or(usize::MAX);
         let readers = Arc::new(Readers::new(Arc::clone(&object_storage), index_cache_size));
-        let shards = Arc::new(Shards::new(manifest, readers));
+        let shards = Arc::new(Shards::new(manifest, Arc::clone(&readers)));
+        let block_cache = StreamReaders::new(config.block_cache_size, 4);
 
         let storage_config = S3StorageConfig {
             wal_cache_size: config.wal_cache_size,
             wal_upload_threshold: config.wal_upload_threshold,
             wal_upload_interval_ms: config.wal_upload_interval_ms,
+            flush_interval_ms: config.flush_interval_ms,
             object_block_size: config.object_block_size,
             object_part_size: config.object_part_size,
         };
         let storage = Arc::new(S3Storage::new(
             storage_config.clone(),
             Arc::clone(&wal),
-            StreamReaders::new(config.block_cache_size, 4),
+            Arc::clone(&block_cache) as Arc<dyn S3BlockCache>,
             Arc::clone(&object_storage),
             Arc::clone(&shards),
             self.failure_handler
                 .unwrap_or_else(|| Arc::new(LogStorageFailureHandler)),
+            self.write_policy
+                .unwrap_or_else(|| Arc::new(Always(WritePath::Wal))),
         ));
         storage.startup().await?;
 
         let stream_client = Arc::new(S3StreamClient::new(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&shards),
+            config.max_open_streams,
         ));
 
         let failover_factory: Arc<dyn FailoverFactory> = match self.failover_factory {
@@ -271,7 +305,7 @@ impl S3StreamBuilder {
 
         let compactor = Arc::new(Compactor::new(
             Arc::clone(&object_storage),
-            self.policy.unwrap_or_else(|| Arc::new(KeepAll)),
+            self.policy.unwrap_or_else(|| Arc::new(Unlimited)),
             CompactConfig {
                 object_block_size: config.object_block_size,
                 object_part_size: config.object_part_size,
@@ -287,7 +321,7 @@ impl S3StreamBuilder {
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    compactor.pass(&shards, now_ms()).await;
+                    compactor.run(&shards, now_ms()).await;
                 }
             })
         });
@@ -297,6 +331,8 @@ impl S3StreamBuilder {
             storage,
             failover,
             shards,
+            readers,
+            block_cache,
             compactor,
             object_storage,
             compaction,
@@ -336,6 +372,20 @@ mod tests {
         }
 
         async fn node(&self, node_id: u32, node_epoch: u64) -> S3StreamEngine {
+            let manifest = self.manifest.clone();
+            let handler = Arc::new(LogStorageFailureHandler);
+            self.engine(node_id, node_epoch, Config::default(), manifest, handler)
+                .await
+        }
+
+        async fn engine(
+            &self,
+            node_id: u32,
+            node_epoch: u64,
+            config: Config,
+            manifest: Arc<dyn Manifest>,
+            handler: Arc<dyn StorageFailureHandler>,
+        ) -> S3StreamEngine {
             self.reservation
                 .acquire(node_id, node_epoch, false)
                 .await
@@ -349,10 +399,11 @@ mod tests {
                 Arc::clone(&self.reservation) as Arc<dyn ReservationService>;
             let wal = Arc::new(ObjectWalService::new(Arc::clone(&self.storage), wal_config));
 
-            S3StreamBuilder::new(Config::default())
+            S3StreamBuilder::new(config)
                 .object_storage(Arc::clone(&self.storage))
                 .write_ahead_log(wal)
-                .manifest(self.manifest.clone())
+                .manifest(manifest)
+                .storage_failure_handler(handler)
                 .failover_factory(Arc::new(DefaultFailoverFactory::with_storage(
                     CLUSTER,
                     Arc::clone(&self.storage),
@@ -393,12 +444,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_reports_each_holder_against_its_limit() {
+        let cluster = Cluster::new();
+        let engine = cluster.node(1, 1).await;
+        let config = Config::default();
+        let idle = engine.memory();
+        assert_eq!(idle.log_cache.used, 0);
+        assert_eq!(idle.log_cache.limit, config.wal_cache_size);
+        assert_eq!(idle.block_cache.limit, config.block_cache_size);
+        assert_eq!(idle.index_cache.limit, config.index_cache_size);
+        assert_eq!(
+            idle.open_streams.limit,
+            config.max_open_streams as u64 * OPEN_STREAM_BYTES
+        );
+        assert!(idle.wal.limit > 0);
+
+        let client = engine.stream_client();
+        client
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
+            .await
+            .unwrap();
+        client.recover().await.unwrap();
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        append(&stream, 3).await;
+
+        let held = engine.memory();
+        assert!(held.log_cache.used >= 3 * 128);
+        assert_eq!(held.open_streams.used, OPEN_STREAM_BYTES);
+        assert_eq!(held.open_stream_count, 1);
+        assert_eq!(
+            held.wal.used, 0,
+            "nothing waits once the appends are durable"
+        );
+        assert_eq!(held.wal_uploads, 0);
+    }
+
+    #[tokio::test]
     async fn a_stream_is_written_and_read_back() {
         let cluster = Cluster::new();
         let engine = cluster.node(1, 1).await;
         let client = engine.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         client.recover().await.unwrap();
@@ -414,6 +507,13 @@ mod tests {
             client.stream(SHARD + 1, STREAM + 1).await,
             Err(Error::NotServed { .. })
         ));
+        client
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD + 1,
+                epoch: cluster.manifest.assign(SHARD + 1),
+            }])
+            .await
+            .unwrap();
         assert!(matches!(
             client.stream(SHARD + 1, STREAM).await,
             Err(Error::Unexpected(_))
@@ -427,13 +527,16 @@ mod tests {
         let first = cluster.node(1, 1).await;
         let client = first.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         let stream = client.stream(SHARD, STREAM).await.unwrap();
         append(&stream, 10).await;
 
-        client.release(SHARD).await.unwrap();
+        client.release(&[SHARD]).await.unwrap();
         assert!(matches!(
             stream.append(AppendContext::default(), batch(0)).await,
             Err(Error::Closed { .. })
@@ -446,7 +549,10 @@ mod tests {
         let second = cluster.node(2, 1).await;
         let client = second.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         let stream = client.stream(SHARD, STREAM).await.unwrap();
@@ -464,22 +570,48 @@ mod tests {
         let engine = cluster.node(1, 1).await;
         let client = engine.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         for _ in 0..4 {
             let stream = client.stream(SHARD, STREAM).await.unwrap();
             append(&stream, 5).await;
-            client.release(SHARD).await.unwrap();
+            client.release(&[SHARD]).await.unwrap();
             client
-                .adopt(SHARD, cluster.manifest.assign(SHARD))
+                .adopt(&[ShardEpoch {
+                    shard_id: SHARD,
+                    epoch: cluster.manifest.assign(SHARD),
+                }])
                 .await
                 .unwrap();
         }
-        assert_eq!(cluster.manifest.load(SHARD).await.unwrap().objects.len(), 4);
+        assert_eq!(
+            cluster
+                .manifest
+                .load(&[SHARD])
+                .await
+                .unwrap()
+                .remove(0)
+                .objects
+                .len(),
+            4
+        );
 
         assert_eq!(engine.compact().await, 1);
-        assert_eq!(cluster.manifest.load(SHARD).await.unwrap().objects.len(), 1);
+        assert_eq!(
+            cluster
+                .manifest
+                .load(&[SHARD])
+                .await
+                .unwrap()
+                .remove(0)
+                .objects
+                .len(),
+            1
+        );
         assert_eq!(engine.sweep(i64::MAX, 100).await.unwrap(), 4);
 
         let stream = client.stream(SHARD, STREAM).await.unwrap();
@@ -493,18 +625,24 @@ mod tests {
         let first = cluster.node(1, 1).await;
         let client = first.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         let stream = client.stream(SHARD, STREAM).await.unwrap();
         append(&stream, 10).await;
         assert_eq!(stream.trim(6).await.unwrap(), 6);
-        client.release(SHARD).await.unwrap();
+        client.release(&[SHARD]).await.unwrap();
 
         let second = cluster.node(2, 1).await;
         let client = second.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         let stream = client.stream(SHARD, STREAM).await.unwrap();
@@ -538,7 +676,10 @@ mod tests {
         let before = cluster.node(1, 1).await;
         let client = before.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         let stream = client.stream(SHARD, STREAM).await.unwrap();
@@ -549,7 +690,10 @@ mod tests {
         let after = cluster.node(1, 2).await;
         let client = after.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         client.recover().await.unwrap();
@@ -565,7 +709,10 @@ mod tests {
         let dead = cluster.node(7, 1).await;
         let client = dead.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         let zombie = client.stream(SHARD, STREAM).await.unwrap();
@@ -574,7 +721,10 @@ mod tests {
         let alive = cluster.node(8, 1).await;
         let client = alive.stream_client();
         client
-            .adopt(SHARD, cluster.manifest.assign(SHARD))
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
             .await
             .unwrap();
         alive
@@ -600,5 +750,162 @@ mod tests {
         append(&stream, 5).await;
         check(&stream, 15).await;
         alive.shutdown().await;
+    }
+    /// A manifest that refuses to lease object ids a number of times.
+    struct FailingManifest {
+        manifest: Arc<MemoryManifest>,
+        refusals: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Manifest for FailingManifest {
+        async fn load(&self, shard_ids: &[u64]) -> Result<Vec<ShardContents>, Error> {
+            self.manifest.load(shard_ids).await
+        }
+
+        async fn prepare(&self, count: u64, ttl_ms: u64) -> Result<u64, Error> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let refuse = |left: usize| left.checked_sub(1);
+            if self.refusals.fetch_update(SeqCst, SeqCst, refuse).is_ok() {
+                return Err(Error::Unexpected("prepare refused".into()));
+            }
+            self.manifest.prepare(count, ttl_ms).await
+        }
+
+        async fn commit(&self, changes: Vec<ShardChange>) -> Result<Vec<Result<(), Error>>, Error> {
+            self.manifest.commit(changes).await
+        }
+
+        async fn removed(&self, before_ms: i64, limit: usize) -> Result<Vec<u64>, Error> {
+            self.manifest.removed(before_ms, limit).await
+        }
+
+        async fn delete(&self, object_ids: &[u64]) -> Result<(), Error> {
+            self.manifest.delete(object_ids).await
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingHandler(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl StorageFailureHandler for RecordingHandler {
+        async fn handle(&self, error: &Error) {
+            if let Error::UploadsStopped { reason } = error {
+                self.0.lock().unwrap().push(reason.clone());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_fails_stops_every_later_one_and_loses_nothing() {
+        let cluster = Cluster::new();
+        let manifest = Arc::new(FailingManifest {
+            manifest: cluster.manifest.clone(),
+            refusals: 1.into(),
+        });
+        let stalls = Arc::new(RecordingHandler::default());
+        let config = Config {
+            wal_upload_interval_ms: 20,
+            ..Config::default()
+        };
+        let engine = cluster.engine(1, 1, config, manifest, stalls.clone()).await;
+        let client = engine.stream_client();
+        client
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
+            .await
+            .unwrap();
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+
+        append(&stream, 5).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while stalls.0.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "uploads never stopped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Nothing more is taken once uploads have stopped: it could only
+        // ever be replayed from the WAL.
+        let refused = stream.append(AppendContext::default(), batch(5)).await;
+        assert!(matches!(refused, Err(Error::UploadsStopped { .. })));
+        assert!(
+            cluster
+                .manifest
+                .load(&[SHARD])
+                .await
+                .unwrap()
+                .remove(0)
+                .objects
+                .is_empty()
+        );
+        assert_eq!(stalls.0.lock().unwrap().len(), 1);
+        assert!(matches!(
+            client.release(&[SHARD]).await,
+            Err(Error::UploadsStopped { .. })
+        ));
+
+        let after = cluster.node(1, 2).await;
+        let client = after.stream_client();
+        client
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
+            .await
+            .unwrap();
+        client.recover().await.unwrap();
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        check(&stream, 5).await;
+        after.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_shard_adopted_again_gets_new_stream_handles() {
+        let cluster = Cluster::new();
+        let engine = cluster.node(1, 1).await;
+        let client = engine.stream_client();
+        client
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
+            .await
+            .unwrap();
+        let earlier = client.stream(SHARD, STREAM).await.unwrap();
+        append(&earlier, 3).await;
+
+        client
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: cluster.manifest.assign(SHARD),
+            }])
+            .await
+            .unwrap();
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+
+        assert!(matches!(
+            earlier.append(AppendContext::default(), batch(0)).await,
+            Err(Error::Closed { .. })
+        ));
+        append(&stream, 2).await;
+        check(&stream, 5).await;
+        client.release(&[SHARD]).await.unwrap();
+        assert!(
+            !cluster
+                .manifest
+                .load(&[SHARD])
+                .await
+                .unwrap()
+                .remove(0)
+                .objects
+                .is_empty()
+        );
+        engine.shutdown().await;
     }
 }

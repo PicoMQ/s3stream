@@ -61,7 +61,6 @@ pub enum S3Operation {
     UploadPartCopy,
     CompleteMultiPartUpload,
     PrepareObject,
-    CommitStreamSetObject,
     CompactedObject,
     CommitStreamObject,
     GetObjects,
@@ -98,13 +97,8 @@ impl S3Operation {
             | UploadPart
             | UploadPartCopy
             | CompleteMultiPartUpload => "S3Request",
-            PrepareObject
-            | CommitStreamSetObject
-            | CompactedObject
-            | CommitStreamObject
-            | GetObjects
-            | GetServerObjects
-            | GetStreamObjects => "S3Object",
+            PrepareObject | CompactedObject | CommitStreamObject | GetObjects
+            | GetServerObjects | GetStreamObjects => "S3Object",
         }
     }
 
@@ -138,7 +132,6 @@ impl S3Operation {
             UploadPartCopy => "upload_part_copy",
             CompleteMultiPartUpload => "complete_multi_part_upload",
             PrepareObject => "prepare",
-            CommitStreamSetObject => "commit_stream_set_object",
             CompactedObject => "compacted_object",
             CommitStreamObject => "commit_stream_object",
             GetObjects => "get_objects",

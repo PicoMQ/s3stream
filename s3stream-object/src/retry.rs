@@ -191,7 +191,7 @@ impl ObjectStorage for RetryingObjectStorage {
         &self,
         options: &WriteOptions,
         key: &str,
-        data: Bytes,
+        data: Vec<Bytes>,
     ) -> Result<WriteResult, ObjectError> {
         let _permit = self
             .write_permits
@@ -267,7 +267,7 @@ impl MultipartWriter for RetryingMultipartWriter {
     /// re-submitting a failed part would upload under a fresh number and leave
     /// a hole. A failed part fails the object and the caller rewrites it. The
     /// inner client still does its own bounded per-request retries.
-    async fn write(&mut self, part: Bytes) -> Result<(), ObjectError> {
+    async fn write(&mut self, part: Vec<Bytes>) -> Result<(), ObjectError> {
         let _permit = self.permits.acquire().await.expect("semaphore closed");
         self.inner.write(part).await
     }
@@ -373,7 +373,7 @@ mod tests {
             &self,
             options: &WriteOptions,
             key: &str,
-            data: Bytes,
+            data: Vec<Bytes>,
         ) -> Result<WriteResult, ObjectError> {
             self.write_attempts.fetch_add(1, Ordering::SeqCst);
             let inflight = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -418,7 +418,7 @@ mod tests {
 
     #[async_trait]
     impl MultipartWriter for FlakyMultipartWriter {
-        async fn write(&mut self, part: Bytes) -> Result<(), ObjectError> {
+        async fn write(&mut self, part: Vec<Bytes>) -> Result<(), ObjectError> {
             self.inner.write(part).await
         }
 
@@ -447,7 +447,11 @@ mod tests {
         let flaky = Arc::new(FlakyStorage::new(3, 0));
         let storage = retrying(Arc::clone(&flaky), RetryConfig::default());
         storage
-            .write(&WriteOptions::default(), "k", Bytes::from_static(b"v"))
+            .write(
+                &WriteOptions::default(),
+                "k",
+                vec![Bytes::from_static(b"v")],
+            )
             .await
             .unwrap();
         assert_eq!(flaky.write_attempts.load(Ordering::SeqCst), 4);
@@ -477,7 +481,7 @@ mod tests {
             ..Default::default()
         };
         let err = storage
-            .write(&options, "k", Bytes::from_static(b"v"))
+            .write(&options, "k", vec![Bytes::from_static(b"v")])
             .await
             .unwrap_err();
         assert!(matches!(err, ObjectError::Timeout { .. }), "got: {err}");
@@ -501,7 +505,7 @@ mod tests {
                         .write(
                             &WriteOptions::default(),
                             &format!("k{i}"),
-                            Bytes::from_static(b"v"),
+                            vec![Bytes::from_static(b"v")],
                         )
                         .await
                 })
@@ -522,8 +526,14 @@ mod tests {
             .writer(&WriteOptions::default(), "mp")
             .await
             .unwrap();
-        writer.write(Bytes::from_static(b"part1-")).await.unwrap();
-        writer.write(Bytes::from_static(b"part2")).await.unwrap();
+        writer
+            .write(vec![Bytes::from_static(b"part1-")])
+            .await
+            .unwrap();
+        writer
+            .write(vec![Bytes::from_static(b"part2")])
+            .await
+            .unwrap();
         writer.finish().await.unwrap();
         let read = storage.read(&ReadOptions::default(), "mp").await.unwrap();
         assert_eq!(read.as_ref(), b"part1-part2");

@@ -11,8 +11,8 @@ mod manifest;
 mod memory;
 mod shards;
 
-pub use compact::{CompactConfig, Compactor, KeepAll, Policy, Retention, plan, sweep};
-pub use index::{Extent, Index, Located, Readers};
-pub use manifest::{Change, Loaded, Manifest, Object, Trim, apply};
+pub use compact::{CompactConfig, Compactor, Retention, RetentionPolicy, Unlimited, plan, sweep};
+pub use index::{Extent, Index, ObjectBlocks, Readers};
+pub use manifest::{Change, Manifest, Object, ShardChange, ShardContents, ShardEpoch, Trim, apply};
 pub use memory::MemoryManifest;
-pub use shards::{Shard, Shards, Written};
+pub use shards::{NewObject, Shard, Shards};

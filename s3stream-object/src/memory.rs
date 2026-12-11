@@ -72,8 +72,9 @@ impl ObjectStorage for MemoryObjectStorage {
         &self,
         _options: &WriteOptions,
         key: &str,
-        data: Bytes,
+        data: Vec<Bytes>,
     ) -> Result<WriteResult, ObjectError> {
+        let data = Bytes::from(data.concat());
         let mut store = self.store.lock().unwrap();
         store
             .objects
@@ -133,15 +134,17 @@ struct MemoryMultipartWriter {
 
 #[async_trait]
 impl MultipartWriter for MemoryMultipartWriter {
-    async fn write(&mut self, part: Bytes) -> Result<(), ObjectError> {
-        self.buf.extend_from_slice(&part);
+    async fn write(&mut self, part: Vec<Bytes>) -> Result<(), ObjectError> {
+        for chunk in part {
+            self.buf.extend_from_slice(&chunk);
+        }
         Ok(())
     }
 
     async fn finish(&mut self) -> Result<WriteResult, ObjectError> {
         let data = self.buf.split().freeze();
         self.storage
-            .write(&WriteOptions::default(), &self.key, data)
+            .write(&WriteOptions::default(), &self.key, vec![data])
             .await
     }
 
@@ -163,7 +166,7 @@ mod tests {
         let storage = MemoryObjectStorage::new(0);
         let opts = WriteOptions::default();
         storage
-            .write(&opts, "a/1", Bytes::from_static(b"hello"))
+            .write(&opts, "a/1", vec![Bytes::from_static(b"hello")])
             .await
             .unwrap();
         let read = storage
@@ -188,15 +191,15 @@ mod tests {
         let storage = MemoryObjectStorage::new(0);
         let opts = WriteOptions::default();
         storage
-            .write(&opts, "wal/1", Bytes::from_static(b"x"))
+            .write(&opts, "wal/1", vec![Bytes::from_static(b"x")])
             .await
             .unwrap();
         storage
-            .write(&opts, "wal/2", Bytes::from_static(b"y"))
+            .write(&opts, "wal/2", vec![Bytes::from_static(b"y")])
             .await
             .unwrap();
         storage
-            .write(&opts, "data/1", Bytes::from_static(b"z"))
+            .write(&opts, "data/1", vec![Bytes::from_static(b"z")])
             .await
             .unwrap();
 
@@ -216,8 +219,8 @@ mod tests {
             .writer(&WriteOptions::default(), "mp/1")
             .await
             .unwrap();
-        writer.write(Bytes::from_static(b"ab")).await.unwrap();
-        writer.write(Bytes::from_static(b"cd")).await.unwrap();
+        writer.write(vec![Bytes::from_static(b"ab")]).await.unwrap();
+        writer.write(vec![Bytes::from_static(b"cd")]).await.unwrap();
         writer.finish().await.unwrap();
         let read = storage.read(&ReadOptions::default(), "mp/1").await.unwrap();
         assert_eq!(&read[..], b"abcd");

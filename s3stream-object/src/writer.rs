@@ -22,9 +22,12 @@ pub const FOOTER_SIZE: usize = 48;
 pub const FOOTER_MAGIC: u64 = 0x88E2_41B7_85F4_CFF7;
 pub const MIN_PART_SIZE: usize = 5 * 1024 * 1024;
 
-/// One sealed data block awaiting upload.
+/// One data block of one stream that waits to be sent. Its bytes are a
+/// header followed by the records' own buffers, kept by reference: nothing
+/// is copied to build a block or to send it.
 struct DataBlock {
-    encoded: Bytes,
+    chunks: Vec<Bytes>,
+    size: usize,
     stream_id: u64,
     start_offset: u64,
     end_offset: u64,
@@ -33,9 +36,10 @@ struct DataBlock {
 
 impl DataBlock {
     fn new(stream_id: u64, records: &[StreamRecordBatch]) -> Self {
-        let encoded = encode_data_block(records);
+        let chunks = block_chunks(records);
         Self {
-            encoded,
+            size: chunks.iter().map(Bytes::len).sum(),
+            chunks,
             stream_id,
             start_offset: records[0].base_offset(),
             end_offset: records[records.len() - 1].last_offset(),
@@ -44,7 +48,7 @@ impl DataBlock {
     }
 
     fn size(&self) -> usize {
-        self.encoded.len()
+        self.size
     }
 }
 
@@ -57,37 +61,43 @@ impl DataBlock {
 ///   calls and only resets when it crosses the threshold.
 /// - Accumulated blocks are flushed as multipart parts once `part_size_threshold`
 ///   is reached (`#tryUploadPart`). The threshold is clamped up to `MIN_PART_SIZE`.
-/// - `close` writes remaining blocks + index block + footer, then completes the
-///   multipart upload.
-pub struct ObjectWriter {
-    writer: Box<dyn MultipartWriter>,
+/// - `close` writes remaining blocks + index block + footer. An object that
+///   never filled a part is sent with that one request. A larger one is a
+///   multipart upload, which `close` completes.
+pub struct ObjectWriter<'a> {
+    storage: &'a dyn ObjectStorage,
+    key: String,
+    options: WriteOptions,
+    /// Open once the first part was sent.
+    writer: Option<Box<dyn MultipartWriter>>,
     block_size_threshold: usize,
     part_size_threshold: usize,
     waiting_upload_blocks: Vec<DataBlock>,
     waiting_upload_size: usize,
-    completed_blocks: Vec<DataBlock>,
+    /// The index entries of the blocks handed to the storage, in order.
+    completed_blocks: Vec<DataBlockIndex>,
     group_acc: usize,
     object_size: u64,
     /// Ordering-check cursor. `None` until the first non-empty write.
     last: Option<(u64, u64)>, // (stream_id, end_offset)
 }
 
-impl ObjectWriter {
-    /// Open a writer for object `object_id`.
-    ///
-    /// `ObjectWriter.writer(objectId, objectStorage, blockSizeThreshold,
-    /// partSizeThreshold, writeOptions)`; the key is `gen_object_key(0, object_id)`.
+impl<'a> ObjectWriter<'a> {
+    /// A writer for object `object_id`, whose key is
+    /// `gen_object_key(0, object_id)`. Nothing is sent until a part fills
+    /// or the writer is closed.
     pub async fn open(
         object_id: u64,
-        storage: &dyn ObjectStorage,
+        storage: &'a dyn ObjectStorage,
         block_size_threshold: usize,
         part_size_threshold: usize,
         options: WriteOptions,
     ) -> Result<Self, ObjectError> {
-        let key = gen_object_key(0, object_id);
-        let writer = storage.writer(&options, &key).await?;
         Ok(Self {
-            writer,
+            storage,
+            key: gen_object_key(0, object_id),
+            options,
+            writer: None,
             block_size_threshold,
             part_size_threshold: part_size_threshold.max(MIN_PART_SIZE),
             waiting_upload_blocks: Vec::new(),
@@ -183,76 +193,84 @@ impl ObjectWriter {
             if part_size < self.part_size_threshold {
                 return Ok(());
             }
-            let mut part = BytesMut::with_capacity(part_size);
-            for block in self.waiting_upload_blocks.drain(..take) {
+            let mut part = Vec::new();
+            let blocks: Vec<DataBlock> = self.waiting_upload_blocks.drain(..take).collect();
+            for block in blocks {
                 self.waiting_upload_size -= block.size();
-                part.put_slice(&block.encoded);
-                self.completed_blocks.push(block);
+                part.extend(self.complete(block));
             }
-            self.writer.write(part.freeze()).await?;
+            let writer = match &mut self.writer {
+                Some(writer) => writer,
+                None => {
+                    let writer = self.storage.writer(&self.options, &self.key).await?;
+                    self.writer.insert(writer)
+                }
+            };
+            writer.write(part).await?;
         }
     }
 
-    /// Finish: flush residual blocks, write index block + footer, complete multipart.
-    /// Returns the final object size. `stream_ranges`/`block_indexes`/`size` remain
+    /// Records a block as handed to the storage and returns its bytes.
+    fn complete(&mut self, block: DataBlock) -> Vec<Bytes> {
+        let start_position = self
+            .completed_blocks
+            .last()
+            .map_or(0, |last| last.start_position + u64::from(last.size));
+        self.completed_blocks.push(DataBlockIndex {
+            block_id: self.completed_blocks.len() as i32,
+            stream_id: block.stream_id,
+            start_offset: block.start_offset,
+            end_offset_delta: (block.end_offset - block.start_offset) as u32,
+            record_count: block.record_count,
+            start_position,
+            size: block.size() as u32,
+        });
+        block.chunks
+    }
+
+    /// Finish: flush residual blocks, write index block + footer. An object
+    /// that never filled a part is sent with one request, a larger one has
+    /// its multipart upload completed. Returns the final object size.
+    /// `block_indexes` and `size` stay readable afterwards.
     pub async fn close(&mut self) -> Result<u64, ObjectError> {
-        let mut tail = BytesMut::new();
-        for block in self.waiting_upload_blocks.drain(..) {
-            tail.put_slice(&block.encoded);
-            self.completed_blocks.push(block);
+        let mut tail = Vec::new();
+        for block in std::mem::take(&mut self.waiting_upload_blocks) {
+            tail.extend(self.complete(block));
         }
         self.waiting_upload_size = 0;
 
-        let mut index_position = 0u64;
+        let index_position = self
+            .completed_blocks
+            .last()
+            .map_or(0, |last| last.start_position + u64::from(last.size));
         let mut index_buf = BytesMut::with_capacity(BLOCK_INDEX_SIZE * self.completed_blocks.len());
-        for block in &self.completed_blocks {
-            DataBlockIndex {
-                block_id: -1,
-                stream_id: block.stream_id,
-                start_offset: block.start_offset,
-                end_offset_delta: (block.end_offset - block.start_offset) as u32,
-                record_count: block.record_count,
-                start_position: index_position,
-                size: block.size() as u32,
-            }
-            .encode(&mut index_buf);
-            index_position += block.size() as u64;
+        for index in &self.completed_blocks {
+            index.encode(&mut index_buf);
         }
         let index_size = index_buf.len();
-        tail.put_slice(&index_buf);
+        index_buf.put_u64(index_position);
+        index_buf.put_u32(index_size as u32);
+        index_buf.put_bytes(0, 40 - 8 - 4);
+        index_buf.put_u64(FOOTER_MAGIC);
+        tail.push(index_buf.freeze());
 
-        tail.put_u64(index_position);
-        tail.put_u32(index_size as u32);
-        tail.put_bytes(0, 40 - 8 - 4);
-        tail.put_u64(FOOTER_MAGIC);
-
-        self.writer.write(tail.freeze()).await?;
+        match &mut self.writer {
+            Some(writer) => {
+                writer.write(tail).await?;
+                writer.finish().await?;
+            }
+            None => {
+                self.storage.write(&self.options, &self.key, tail).await?;
+            }
+        }
         self.object_size = index_position + index_size as u64 + FOOTER_SIZE as u64;
-        self.writer.finish().await?;
         Ok(self.object_size)
     }
 
     /// Index entries of all completed blocks (needed by composite-object writers and
     /// compaction). Positions match what `close` writes.
     pub fn block_indexes(&self) -> Vec<DataBlockIndex> {
-        let mut position = 0u64;
-        self.completed_blocks
-            .iter()
-            .enumerate()
-            .map(|(i, block)| {
-                let index = DataBlockIndex {
-                    block_id: i as i32,
-                    stream_id: block.stream_id,
-                    start_offset: block.start_offset,
-                    end_offset_delta: (block.end_offset - block.start_offset) as u32,
-                    record_count: block.record_count,
-                    start_position: position,
-                    size: block.size() as u32,
-                };
-                position += block.size() as u64;
-                index
-            })
-            .collect()
+        self.completed_blocks.clone()
     }
 
     /// Total object size (final after `close`).
@@ -262,32 +280,147 @@ impl ObjectWriter {
 
     /// Bucket the object is being written to.
     pub fn bucket_id(&self) -> i16 {
-        self.writer.bucket_id()
+        self.storage.bucket_id()
     }
 }
 
-/// Encode one data block (header + concatenated encoded records) for one
-/// stream. Exposed for tests and the WAL-side recovery upload, which builds
-/// blocks directly.
-pub fn encode_data_block(records: &[StreamRecordBatch]) -> Bytes {
+/// A data block as the chunks that make it up: its header, then each
+/// record's encoded bytes, by reference.
+fn block_chunks(records: &[StreamRecordBatch]) -> Vec<Bytes> {
     assert!(!records.is_empty(), "data block must contain records");
     let data_len: usize = records.iter().map(|r| r.encoded().len()).sum();
-    let mut buf = BytesMut::with_capacity(BLOCK_HEADER_SIZE + data_len);
-    buf.put_u8(DATA_BLOCK_MAGIC);
-    buf.put_u8(DATA_BLOCK_DEFAULT_FLAG);
-    buf.put_u32(records.len() as u32);
-    buf.put_u32(data_len as u32);
-    for record in records {
-        buf.put_slice(&record.encoded());
-    }
-    buf.freeze()
+    let mut header = BytesMut::with_capacity(BLOCK_HEADER_SIZE);
+    header.put_u8(DATA_BLOCK_MAGIC);
+    header.put_u8(DATA_BLOCK_DEFAULT_FLAG);
+    header.put_u32(records.len() as u32);
+    header.put_u32(data_len as u32);
+
+    let mut chunks = Vec::with_capacity(records.len() + 1);
+    chunks.push(header.freeze());
+    chunks.extend(records.iter().map(StreamRecordBatch::encoded));
+    chunks
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
     use super::*;
     use crate::memory::MemoryObjectStorage;
-    use crate::storage::ReadOptions;
+    use crate::storage::{ObjectInfo, ObjectPath, ReadOptions, WriteResult};
+
+    /// Records how each object reached the storage.
+    struct Requests {
+        inner: MemoryObjectStorage,
+        single: Mutex<Vec<Vec<Bytes>>>,
+        multipart: Mutex<usize>,
+    }
+
+    impl Requests {
+        fn new() -> Self {
+            Self {
+                inner: MemoryObjectStorage::new(0),
+                single: Mutex::new(Vec::new()),
+                multipart: Mutex::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStorage for Requests {
+        async fn readiness_check(&self) -> Result<(), ObjectError> {
+            self.inner.readiness_check().await
+        }
+
+        async fn range_read(
+            &self,
+            options: &ReadOptions,
+            key: &str,
+            start: u64,
+            end: Option<u64>,
+        ) -> Result<Bytes, ObjectError> {
+            self.inner.range_read(options, key, start, end).await
+        }
+
+        async fn write(
+            &self,
+            options: &WriteOptions,
+            key: &str,
+            data: Vec<Bytes>,
+        ) -> Result<WriteResult, ObjectError> {
+            self.single.lock().unwrap().push(data.clone());
+            self.inner.write(options, key, data).await
+        }
+
+        async fn writer(
+            &self,
+            options: &WriteOptions,
+            key: &str,
+        ) -> Result<Box<dyn MultipartWriter>, ObjectError> {
+            *self.multipart.lock().unwrap() += 1;
+            self.inner.writer(options, key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, ObjectError> {
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, paths: &[ObjectPath]) -> Result<(), ObjectError> {
+            self.inner.delete(paths).await
+        }
+
+        fn bucket_id(&self) -> i16 {
+            self.inner.bucket_id()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_below_a_part_is_one_request_of_the_records_own_buffers() {
+        let storage = Requests::new();
+        let records = [record(5, 1, 0, 100), record(5, 1, 1, 100)];
+        let mut writer =
+            ObjectWriter::open(1, &storage, 1 << 20, 16 << 20, WriteOptions::default())
+                .await
+                .unwrap();
+        writer.write(5, &records).await.unwrap();
+        let size = writer.close().await.unwrap();
+
+        assert_eq!(*storage.multipart.lock().unwrap(), 0);
+        let single = storage.single.lock().unwrap();
+        assert_eq!(single.len(), 1);
+        let chunks = &single[0];
+        assert_eq!(chunks.iter().map(Bytes::len).sum::<usize>() as u64, size);
+        for record in &records {
+            let buffer = record.encoded();
+            assert!(
+                chunks.iter().any(|chunk| chunk.as_ptr() == buffer.as_ptr()),
+                "a record was copied"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_that_fills_a_part_is_a_multipart_upload() {
+        let storage = Requests::new();
+        let records: Vec<StreamRecordBatch> =
+            (0..6).map(|offset| record(5, 1, offset, 1 << 20)).collect();
+        let mut writer =
+            ObjectWriter::open(2, &storage, 1 << 20, MIN_PART_SIZE, WriteOptions::default())
+                .await
+                .unwrap();
+        writer.write(5, &records).await.unwrap();
+        let size = writer.close().await.unwrap();
+
+        assert_eq!(*storage.multipart.lock().unwrap(), 1);
+        assert!(storage.single.lock().unwrap().is_empty());
+        let stored = storage
+            .read(&ReadOptions::default(), &gen_object_key(0, 2))
+            .await
+            .unwrap();
+        assert_eq!(stored.len() as u64, size);
+    }
 
     #[test]
     fn constants_match_java() {

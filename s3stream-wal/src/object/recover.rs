@@ -345,7 +345,7 @@ mod tests {
                 .write(
                     &WriteOptions::default(),
                     object["path"].as_str().unwrap(),
-                    Bytes::from(bytes),
+                    vec![Bytes::from(bytes)],
                 )
                 .await
                 .unwrap();

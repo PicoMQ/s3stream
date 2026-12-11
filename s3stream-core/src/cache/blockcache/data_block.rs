@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use s3stream_codec::StreamRecordBatch;
 use s3stream_object::{DataBlockIndex, ObjectReader, decode_data_block};
 
-use crate::api::StreamError;
+use crate::api::{Budget, StreamError};
 
 use super::size_limiter::AsyncSizeLimiter;
 use super::{ColdReadInflightRegistry, now_ms};
@@ -261,12 +261,25 @@ struct Shard {
 pub struct DataBlockCache {
     shards: Vec<Mutex<Shard>>,
     limiter: Arc<AsyncSizeLimiter>,
+    max_size: u64,
     ttl_ms: u64,
     check_interval_ms: u64,
     cold_reads: Arc<ColdReadInflightRegistry>,
 }
 
 impl DataBlockCache {
+    /// The bytes of blocks held, against the cache's size.
+    pub fn budget(&self) -> Budget {
+        let free = self.limiter.permits();
+        let used = i64::try_from(self.max_size)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(free);
+        Budget {
+            used: u64::try_from(used).unwrap_or(0),
+            limit: self.max_size,
+        }
+    }
+
     pub fn new(max_size: u64, concurrency: usize) -> Arc<Self> {
         Self::with_config(
             max_size,
@@ -294,6 +307,7 @@ impl DataBlockCache {
         Arc::new(Self {
             shards,
             limiter: Arc::new(AsyncSizeLimiter::new(max_size)),
+            max_size,
             ttl_ms,
             check_interval_ms,
             cold_reads: Arc::new(ColdReadInflightRegistry::new()),
@@ -501,7 +515,7 @@ mod tests {
         S3ObjectMetadata {
             object_id,
             object_size: size,
-            attributes: ObjectAttributes::new(0, false, false),
+            attributes: ObjectAttributes::new(0),
         }
     }
 
