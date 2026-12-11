@@ -9,7 +9,7 @@ use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_mai
 use s3stream_codec::StreamRecordBatch;
 use s3stream_core::cache::block_cache::S3BlockCache;
 use s3stream_core::cache::blockcache::StreamReaders;
-use s3stream_core::shard::{MemoryManifest, Readers, Shard, Shards, Written};
+use s3stream_core::shard::{MemoryManifest, NewObject, Readers, Shard, ShardEpoch, Shards};
 use s3stream_object::{
     MemoryObjectStorage, ObjectAttributes, ObjectStorage, ObjectWriter, WriteOptions,
 };
@@ -39,7 +39,14 @@ fn setup() -> Env {
     let shard = runtime.block_on(async {
         let shared: Arc<dyn ObjectStorage> = storage.clone();
         let shards = Shards::new(manifest.clone(), Arc::new(Readers::new(shared, usize::MAX)));
-        let shard = shards.adopt(SHARD, manifest.assign(SHARD)).await.unwrap();
+        let shard = shards
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: manifest.assign(SHARD),
+            }])
+            .await
+            .unwrap()
+            .remove(0);
         for object_index in 0..OBJECTS {
             let object_id = object_index + 1;
             let start = object_index * RECORDS_PER_OBJECT;
@@ -67,12 +74,14 @@ fn setup() -> Env {
             writer.write(stream_id, &records).await.unwrap();
             let size = writer.close().await.unwrap();
             shard
-                .upload(Written {
+                .upload(NewObject {
                     object_id,
                     size,
                     attributes: ObjectAttributes::default(),
                     oldest_ms: 0,
                     newest_ms: 0,
+                    lowest_stream: stream_id,
+                    highest_stream: stream_id,
                 })
                 .await
                 .unwrap();

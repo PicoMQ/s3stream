@@ -16,7 +16,7 @@ use crate::cache::log_cache::LogCacheBlock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expected {
     /// The stream's shard is not served here. Its records are dropped.
-    Nothing,
+    Unserved,
     /// The shard holds nothing of the stream. Its first record is taken
     /// wherever it starts.
     Any,
@@ -108,7 +108,7 @@ fn process_record(
     let record = &result.record;
     let stream_id = record.stream_id();
     match expected.get(&stream_id).copied() {
-        None | Some(Expected::Nothing) => return None,
+        None | Some(Expected::Unserved) => return None,
         Some(Expected::Any) => {}
         Some(Expected::Offset(next)) if next > record.base_offset() => return None,
         Some(Expected::Offset(next)) if next < record.base_offset() => {
@@ -173,7 +173,7 @@ mod tests {
         Ok(match (shard_id, stream_id) {
             (1, 1) => Expected::Offset(3),
             (1, _) => Expected::Any,
-            _ => Expected::Nothing,
+            _ => Expected::Unserved,
         })
     }
 

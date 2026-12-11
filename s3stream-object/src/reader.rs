@@ -35,9 +35,6 @@ pub struct ObjectReader {
 
 impl ObjectReader {
     /// Open a reader (no I/O yet).
-    ///
-    /// Composite objects
-    /// (attributes COMPOSITE bit) must be opened via `composite::CompositeObjectReader`
     pub fn new(metadata: S3ObjectMetadata, storage: Arc<dyn ObjectStorage>) -> Self {
         let read_options = ReadOptions {
             bucket_id: Some(metadata.attributes.bucket_id()),
@@ -236,7 +233,7 @@ mod tests {
         S3ObjectMetadata {
             object_id,
             object_size,
-            attributes: ObjectAttributes::new(0, false, false),
+            attributes: ObjectAttributes::new(0),
         }
     }
 
@@ -288,7 +285,7 @@ mod tests {
                 .write(
                     &WriteOptions::default(),
                     &gen_object_key(0, object_id),
-                    golden.clone().into(),
+                    vec![golden.clone().into()],
                 )
                 .await
                 .unwrap();
@@ -367,7 +364,7 @@ mod tests {
         let n = bytes.len();
         bytes[n - 1] ^= 0xFF;
         storage
-            .write(&WriteOptions::default(), &key, bytes.into())
+            .write(&WriteOptions::default(), &key, vec![bytes.into()])
             .await
             .unwrap();
 

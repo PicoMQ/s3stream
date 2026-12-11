@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 
-use crate::api::StreamError;
+use crate::api::{Budget, StreamError};
 use crate::cache::block_cache::S3BlockCache;
 use crate::shard::Shard;
 use crate::storage::ReadDataBlock;
@@ -39,6 +39,11 @@ pub struct StreamReaders {
 }
 
 impl StreamReaders {
+    /// The bytes of data blocks held, against the cache's size.
+    pub fn budget(&self) -> Budget {
+        self.deps.data_block_cache.budget()
+    }
+
     /// `cache_size` is the DataBlockCache budget in bytes.
     pub fn new(cache_size: u64, concurrency: usize) -> Arc<Self> {
         Self::with_config(
@@ -205,7 +210,7 @@ mod tests {
     };
 
     use crate::api::results::CacheAccessType;
-    use crate::shard::{MemoryManifest, Readers, Shards, Written};
+    use crate::shard::{MemoryManifest, NewObject, Readers, ShardEpoch, Shards};
 
     const SHARD: u64 = 1;
 
@@ -220,7 +225,14 @@ mod tests {
         let storage = Arc::new(MemoryObjectStorage::new(0));
         let shared: Arc<dyn ObjectStorage> = storage.clone();
         let shards = Shards::new(manifest.clone(), Arc::new(Readers::new(shared, usize::MAX)));
-        let shard = shards.adopt(SHARD, manifest.assign(SHARD)).await.unwrap();
+        let shard = shards
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch: manifest.assign(SHARD),
+            }])
+            .await
+            .unwrap()
+            .remove(0);
         Fixture {
             shard,
             storage,
@@ -236,7 +248,7 @@ mod tests {
         end: u64,
         payload_len: usize,
         block_size: usize,
-    ) -> Written {
+    ) -> NewObject {
         let records: Vec<StreamRecordBatch> = (start..end)
             .map(|o| {
                 StreamRecordBatch::new(f.stream_id, SHARD, o, 1, vec![o as u8; payload_len].into())
@@ -253,12 +265,14 @@ mod tests {
         .unwrap();
         writer.write(f.stream_id, &records).await.unwrap();
         let size = writer.close().await.unwrap();
-        Written {
+        NewObject {
             object_id,
             size,
             attributes: ObjectAttributes::default(),
             oldest_ms: 0,
             newest_ms: 0,
+            lowest_stream: f.stream_id,
+            highest_stream: f.stream_id,
         }
     }
 

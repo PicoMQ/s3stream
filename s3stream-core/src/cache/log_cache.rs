@@ -10,14 +10,21 @@
 //! - right-intersect => the cached tail only (block cache serves the head).
 //! - left-intersect or miss => empty.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use s3stream_codec::StreamRecordBatch;
 use s3stream_wal::RecordOffset;
 
-pub const MATCH_ALL_STREAMS: u64 = u64::MAX;
+/// Which of the records waiting to be uploaded are meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Stream(u64),
+    Shard(u64),
+    All,
+}
+
 const MAX_BLOCKS_COUNT: usize = 64;
 const MERGE_BLOCK_THRESHOLD: usize = 8;
 
@@ -156,6 +163,8 @@ pub struct LogCacheBlock {
 
 struct BlockInner {
     map: HashMap<u64, StreamCache>,
+    /// The streams of each shard that has records here.
+    shards: HashMap<u64, HashSet<u64>>,
     first_record: Option<std::time::Instant>,
     last_record_offset: Option<RecordOffset>,
 }
@@ -167,6 +176,7 @@ impl LogCacheBlock {
             max_size,
             inner: Mutex::new(BlockInner {
                 map: HashMap::new(),
+                shards: HashMap::new(),
                 first_record: None,
                 last_record_offset: None,
             }),
@@ -181,7 +191,7 @@ impl LogCacheBlock {
     }
 
     /// When the block took its first record. A block can sit empty for any
-    /// length of time, so its fill rate is measured from here.
+    /// length of time, so the age of its oldest record is measured from here.
     pub fn first_record(&self) -> Option<std::time::Instant> {
         self.inner.lock().expect("block poisoned").first_record
     }
@@ -195,6 +205,7 @@ impl LogCacheBlock {
             return false;
         }
         let occupied = record.occupied_size() as u64;
+        let (shard_id, stream_id) = (record.shard_id(), record.stream_id());
         let mut inner = self.inner.lock().expect("block poisoned");
         let cache = inner
             .map
@@ -204,6 +215,7 @@ impl LogCacheBlock {
             self.overflow.store(true, Ordering::Relaxed);
             return false;
         }
+        inner.shards.entry(shard_id).or_default().insert(stream_id);
         inner
             .first_record
             .get_or_insert_with(std::time::Instant::now);
@@ -274,14 +286,53 @@ impl LogCacheBlock {
     }
 
     pub fn contains_stream(&self, stream_id: u64) -> bool {
-        if stream_id == MATCH_ALL_STREAMS {
-            return true;
+        self.contains(Scope::Stream(stream_id))
+    }
+
+    /// Whether the block has records in the scope. An empty block has none.
+    pub fn contains(&self, scope: Scope) -> bool {
+        let inner = self.inner.lock().expect("block poisoned");
+        match scope {
+            Scope::Stream(stream_id) => inner.map.contains_key(&stream_id),
+            Scope::Shard(shard_id) => inner.shards.contains_key(&shard_id),
+            Scope::All => !inner.map.is_empty(),
         }
-        self.inner
-            .lock()
-            .expect("block poisoned")
-            .map
-            .contains_key(&stream_id)
+    }
+
+    /// Moves the records of the given shards out into a block of their own.
+    /// `None` when the block has none of them.
+    fn split(&self, shards: &HashSet<u64>) -> Option<LogCacheBlock> {
+        let mut inner = self.inner.lock().expect("block poisoned");
+        let split = LogCacheBlock::new(u64::MAX);
+        let mut moved = 0u64;
+        {
+            let mut split_inner = split.inner.lock().expect("block poisoned");
+            for shard_id in shards {
+                let Some(streams) = inner.shards.remove(shard_id) else {
+                    continue;
+                };
+                for stream_id in &streams {
+                    let Some(cache) = inner.map.remove(stream_id) else {
+                        continue;
+                    };
+                    moved += cache
+                        .records
+                        .iter()
+                        .map(|record| record.occupied_size() as u64)
+                        .sum::<u64>();
+                    split_inner.map.insert(*stream_id, cache);
+                }
+                split_inner.shards.insert(*shard_id, streams);
+            }
+            split_inner.first_record = inner.first_record;
+        }
+        if moved == 0 {
+            return None;
+        }
+
+        self.size.fetch_sub(moved, Ordering::Relaxed);
+        split.size.store(moved, Ordering::Relaxed);
+        Some(split)
     }
 
     fn free(&self) {
@@ -432,25 +483,41 @@ impl LogCache {
         block
     }
 
-    /// Whether the block being filled has records of the stream.
-    pub fn holds(&self, stream_id: u64) -> bool {
-        let state = self.state.read().expect("cache poisoned");
-        let active = state.active();
-        if stream_id == MATCH_ALL_STREAMS {
-            return active.size() > 0;
-        }
-        active.contains_stream(stream_id)
+    /// Whether the block being filled has records in the scope.
+    pub fn contains(&self, scope: Scope) -> bool {
+        self.state
+            .read()
+            .expect("cache poisoned")
+            .active()
+            .contains(scope)
     }
 
-    pub fn archive_current_block_if_contains(&self, stream_id: u64) -> Option<Arc<LogCacheBlock>> {
+    pub fn archive_current_block_if_contains(&self, scope: Scope) -> Option<Arc<LogCacheBlock>> {
         let mut state = self.state.write().expect("cache poisoned");
-        let active = state.active();
-        let should_archive = if stream_id == MATCH_ALL_STREAMS {
-            active.size() > 0
-        } else {
-            active.contains_stream(stream_id)
-        };
+        let should_archive = state.active().contains(scope);
         should_archive.then(|| self.archive_current_block0(&mut state))
+    }
+
+    /// Seals the records of the given shards as a block of their own, just
+    /// ahead of the block being filled, so each stream's records stay in
+    /// offset order along the blocks. The block holds no position in the
+    /// WAL, so committing it trims nothing there. `None` when the block
+    /// being filled has none of them.
+    pub fn archive_shards(&self, shards: &HashSet<u64>) -> Option<Arc<LogCacheBlock>> {
+        let mut state = self.state.write().expect("cache poisoned");
+        let block = Arc::new(state.active().split(shards)?);
+        let active = state.blocks.len() - 1;
+        state.blocks.insert(active, block.clone());
+        Some(block)
+    }
+
+    /// The id of the block being filled.
+    pub fn active_block_id(&self) -> u64 {
+        self.state
+            .read()
+            .expect("cache poisoned")
+            .active()
+            .block_id()
     }
 
     /// Mark a committed block's memory reclaimable.
@@ -540,6 +607,13 @@ impl LogCache {
     fn merge_block(merged: &LogCacheBlock, source: &LogCacheBlock) {
         let source_inner = source.inner.lock().expect("block poisoned");
         let mut merged_inner = merged.inner.lock().expect("block poisoned");
+        for (shard_id, streams) in &source_inner.shards {
+            merged_inner
+                .shards
+                .entry(*shard_id)
+                .or_default()
+                .extend(streams);
+        }
         merged.size.fetch_add(source.size(), Ordering::Relaxed);
         if source_inner.last_record_offset.is_some() {
             merged_inner.last_record_offset = source_inner.last_record_offset;
@@ -708,26 +782,38 @@ mod tests {
     #[test]
     fn conditional_archive() {
         let cache = LogCache::new(1 << 30, 1 << 20);
-        assert!(cache.archive_current_block_if_contains(1).is_none());
-        assert!(cache.put(record(1, 0, 1, 8)));
-        assert!(cache.archive_current_block_if_contains(2).is_none());
-        assert!(cache.archive_current_block_if_contains(1).is_some());
-        // MATCH_ALL only when non-empty.
         assert!(
             cache
-                .archive_current_block_if_contains(MATCH_ALL_STREAMS)
+                .archive_current_block_if_contains(Scope::Stream(1))
+                .is_none()
+        );
+        assert!(cache.put(record(1, 0, 1, 8)));
+        assert!(
+            cache
+                .archive_current_block_if_contains(Scope::Stream(2))
+                .is_none()
+        );
+        assert!(
+            cache
+                .archive_current_block_if_contains(Scope::Stream(1))
+                .is_some()
+        );
+        // Everything only when non-empty.
+        assert!(
+            cache
+                .archive_current_block_if_contains(Scope::All)
                 .is_none()
         );
         assert!(cache.put(record(3, 0, 1, 8)));
         assert!(
             cache
-                .archive_current_block_if_contains(MATCH_ALL_STREAMS)
+                .archive_current_block_if_contains(Scope::All)
                 .is_some()
         );
     }
 
-    /// An empty block has no fill rate. Its clock starts at the first record,
-    /// however long the block sat empty before.
+    /// An empty block has no oldest record. Its clock starts at the first
+    /// record, however long the block sat empty before.
     #[test]
     fn block_times_its_first_record() {
         let block = LogCacheBlock::new(1 << 20);
@@ -754,5 +840,39 @@ mod tests {
         cache.set_last_record_offset(offset);
         let block = cache.archive_current_block();
         assert_eq!(block.last_record_offset(), Some(offset));
+    }
+
+    #[test]
+    fn the_records_of_a_shard_are_sealed_ahead_of_the_rest() {
+        let record = |stream_id, shard_id, offset| {
+            StreamRecordBatch::new(
+                stream_id,
+                shard_id,
+                offset,
+                1,
+                bytes::Bytes::from(vec![0u8; 8]),
+            )
+        };
+        let cache = LogCache::new(1 << 20, 1 << 20);
+        assert!(cache.put(record(1, 4, 0)));
+        assert!(cache.put(record(2, 5, 0)));
+        assert!(cache.put(record(1, 4, 1)));
+        let size = cache.size();
+
+        let sealed = cache.archive_shards(&HashSet::from([4])).unwrap();
+
+        assert!(sealed.contains(Scope::Shard(4)));
+        assert!(!sealed.contains(Scope::Shard(5)));
+        assert_eq!(sealed.records()[&1].len(), 2);
+        assert!(sealed.last_record_offset().is_none());
+        assert!(!cache.contains(Scope::Shard(4)));
+        assert!(cache.contains(Scope::Shard(5)));
+        assert_eq!(cache.size(), size);
+        assert!(cache.archive_shards(&HashSet::from([4])).is_none());
+
+        assert!(cache.put(record(1, 4, 2)));
+        let read = cache.get(1, 0, 3, usize::MAX);
+        let offsets: Vec<u64> = read.iter().map(|record| record.base_offset()).collect();
+        assert_eq!(offsets, vec![0, 1, 2]);
     }
 }
