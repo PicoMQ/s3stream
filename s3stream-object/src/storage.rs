@@ -110,8 +110,10 @@ pub struct WriteResult {
 /// through this.
 #[async_trait]
 pub trait MultipartWriter: Send + Sync {
-    /// Queue `part` for upload. Parts are uploaded pipelined, in order.
-    async fn write(&mut self, part: Bytes) -> Result<(), ObjectError>;
+    /// Queue `part` for upload, given as the chunks that make it up, in
+    /// order. Parts are uploaded pipelined, in order. A backend that can
+    /// send chunks as they are does not join them.
+    async fn write(&mut self, part: Vec<Bytes>) -> Result<(), ObjectError>;
 
     /// Complete the upload. Resolves when the object is durable. Must be called at
     /// most once. Write/finish after finish is a caller bug.
@@ -151,12 +153,14 @@ pub trait ObjectStorage: Send + Sync {
         self.range_read(options, key, 0, RANGE_READ_TO_END).await
     }
 
-    /// Single-shot PUT of a complete object.
+    /// Single-shot PUT of a complete object, given as the chunks that make
+    /// it up, in order. A backend that can send chunks as they are does not
+    /// join them.
     async fn write(
         &self,
         options: &WriteOptions,
         key: &str,
-        data: Bytes,
+        data: Vec<Bytes>,
     ) -> Result<WriteResult, ObjectError>;
 
     /// Open a streaming multipart writer for large objects.
@@ -326,10 +330,10 @@ struct AdapterMultipartWriter {
 
 #[async_trait]
 impl MultipartWriter for AdapterMultipartWriter {
-    async fn write(&mut self, part: Bytes) -> Result<(), ObjectError> {
+    async fn write(&mut self, part: Vec<Bytes>) -> Result<(), ObjectError> {
         self.upload
             .get_mut()
-            .put_part(object_store::PutPayload::from_bytes(part))
+            .put_part(part.into_iter().collect())
             .await
             .map_err(|e| backend_error(&self.key, e))
     }
@@ -407,11 +411,11 @@ impl ObjectStorage for ObjectStoreAdapter {
         &self,
         _options: &WriteOptions,
         key: &str,
-        data: Bytes,
+        data: Vec<Bytes>,
     ) -> Result<WriteResult, ObjectError> {
         let path = object_store::path::Path::from(key);
         self.inner
-            .put(&path, object_store::PutPayload::from_bytes(data))
+            .put(&path, data.into_iter().collect())
             .await
             .map_err(|e| backend_error(key, e))?;
         Ok(WriteResult {
@@ -459,12 +463,23 @@ impl ObjectStorage for ObjectStoreAdapter {
             .collect())
     }
 
+    /// Deletes through the backend's bulk call where it has one, so a long
+    /// list costs a request per thousand objects and not one per object.
     async fn delete(&self, paths: &[ObjectPath]) -> Result<(), ObjectError> {
-        for object_path in paths {
-            let path = object_store::path::Path::from(object_path.key.as_str());
-            match self.inner.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(backend_error(&object_path.key, e)),
+        use futures::StreamExt;
+
+        let locations: Vec<object_store::Result<object_store::path::Path>> = paths
+            .iter()
+            .map(|path| Ok(object_store::path::Path::from(path.key.as_str())))
+            .collect();
+        let mut deleted = self
+            .inner
+            .delete_stream(futures::stream::iter(locations).boxed());
+
+        while let Some(result) = deleted.next().await {
+            match result {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(ObjectError::Backend(e)),
             }
         }
         Ok(())
@@ -497,7 +512,7 @@ mod tests {
         // Write/read round trip + range semantics.
         let data = Bytes::from((0u16..=255).map(|b| b as u8).collect::<Vec<_>>());
         storage
-            .write(&WriteOptions::default(), "contract/a/1", data.clone())
+            .write(&WriteOptions::default(), "contract/a/1", vec![data.clone()])
             .await
             .unwrap();
         let read = storage
@@ -518,11 +533,11 @@ mod tests {
 
         // Listing under a prefix.
         storage
-            .write(&WriteOptions::default(), "contract/a/2", data.clone())
+            .write(&WriteOptions::default(), "contract/a/2", vec![data.clone()])
             .await
             .unwrap();
         storage
-            .write(&WriteOptions::default(), "contract/b/1", data.clone())
+            .write(&WriteOptions::default(), "contract/b/1", vec![data.clone()])
             .await
             .unwrap();
         let mut listed: Vec<String> = storage
@@ -551,8 +566,14 @@ mod tests {
             .writer(&WriteOptions::default(), "contract/mp")
             .await
             .unwrap();
-        writer.write(Bytes::from_static(b"part1-")).await.unwrap();
-        writer.write(Bytes::from_static(b"part2")).await.unwrap();
+        writer
+            .write(vec![Bytes::from_static(b"part1-")])
+            .await
+            .unwrap();
+        writer
+            .write(vec![Bytes::from_static(b"part2")])
+            .await
+            .unwrap();
         writer.finish().await.unwrap();
         let read = storage
             .read(&ReadOptions::default(), "contract/mp")

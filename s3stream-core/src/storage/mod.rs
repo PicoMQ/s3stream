@@ -3,6 +3,8 @@
 //! Specification: `specification/upload-protocol.md`.
 
 pub mod confirm;
+pub mod path;
+mod pending;
 pub mod recovery;
 pub mod s3_storage;
 pub mod upload;
@@ -13,6 +15,7 @@ use s3stream_codec::StreamRecordBatch;
 
 use crate::api::StreamError;
 use crate::api::results::CacheAccessType;
+use crate::cache::log_cache::Scope;
 use crate::context::{AppendContext, FetchContext};
 
 /// Result of a storage-level read: encoded batches + cache provenance.
@@ -68,7 +71,10 @@ pub trait Storage: Send + Sync {
         max_bytes: usize,
     ) -> Result<ReadDataBlock, StreamError>;
 
-    /// Force-upload everything buffered for `stream_id` (stream close path). Resolves
-    /// when committed.
-    async fn force_upload(&self, stream_id: u64) -> Result<(), StreamError>;
+    /// Uploads every record in the scope that no object has yet. Resolves
+    /// when they are committed, and fails when an upload could not be.
+    async fn force_upload(&self, scope: Scope) -> Result<(), StreamError>;
+
+    /// Whether records in the scope are confirmed but in no object yet.
+    fn has_uncommitted(&self, scope: Scope) -> bool;
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use s3stream_object::{ObjectStorage, ReadOptions, ThrottleStrategy, WriteOptions};
+use s3stream_object::{ObjectPath, ObjectStorage, ReadOptions, ThrottleStrategy, WriteOptions};
 
 use super::keys::DEFAULT_NAMESPACE;
 use crate::{ReservationService, WalError};
@@ -64,7 +64,7 @@ impl ReservationService for ObjectReservationService {
             .write(
                 &options,
                 &self.path(node_id),
-                Self::target_bytes(node_id, epoch, failover),
+                vec![Self::target_bytes(node_id, epoch, failover)],
             )
             .await?;
         Ok(())
@@ -96,6 +96,16 @@ impl ReservationService for ObjectReservationService {
                 Ok(false)
             }
         }
+    }
+
+    async fn release(&self, node_id: u32) -> Result<(), WalError> {
+        tracing::info!(node_id, "release WAL reservation");
+        let path = ObjectPath {
+            bucket_id: self.bucket_id,
+            key: self.path(node_id),
+        };
+        self.storage.delete(&[path]).await?;
+        Ok(())
     }
 }
 
@@ -135,6 +145,18 @@ mod tests {
         svc.acquire(1, 6, false).await.unwrap();
         assert!(!svc.verify(1, 5, false).await.unwrap());
         assert!(svc.verify(1, 6, false).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_released_reservation_verifies_false_at_every_epoch() {
+        let svc = service();
+        svc.acquire(1, 5, false).await.unwrap();
+
+        svc.release(1).await.unwrap();
+
+        assert!(!svc.verify(1, 5, false).await.unwrap());
+        assert!(!svc.verify(1, 5, true).await.unwrap());
+        svc.release(1).await.unwrap();
     }
 
     /// The failover flag participates in the byte comparison.

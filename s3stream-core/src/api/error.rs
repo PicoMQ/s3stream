@@ -37,6 +37,12 @@ pub enum StreamError {
     #[error("object: {0}")]
     Object(#[from] s3stream_object::ObjectError),
 
+    /// An upload could not be committed, so nothing more leaves the WAL.
+    /// What was acknowledged is still in the WAL. The host should stop
+    /// the node and let its WAL be replayed.
+    #[error("uploads stopped: {reason}")]
+    UploadsStopped { reason: String },
+
     #[error("unexpected: {0}")]
     Unexpected(String),
 }

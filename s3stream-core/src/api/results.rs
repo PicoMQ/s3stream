@@ -26,16 +26,19 @@ pub struct AppendResult {
 #[derive(Debug)]
 pub struct PendingAppend {
     base_offset: u64,
+    payload: Bytes,
     durable: tokio::sync::oneshot::Receiver<Result<AppendResult, crate::api::StreamError>>,
 }
 
 impl PendingAppend {
     pub fn new(
         base_offset: u64,
+        payload: Bytes,
         durable: tokio::sync::oneshot::Receiver<Result<AppendResult, crate::api::StreamError>>,
     ) -> Self {
         Self {
             base_offset,
+            payload,
             durable,
         }
     }
@@ -43,6 +46,13 @@ impl PendingAppend {
     /// Base offset reserved at submit time (records land here, in submit order).
     pub fn base_offset(&self) -> u64 {
         self.base_offset
+    }
+
+    /// The appended payload as a view into the record the engine stores. A
+    /// caller that keeps recent payloads holds this one, so the bytes are in
+    /// memory once and not once for the engine and once for the caller.
+    pub fn payload(&self) -> Bytes {
+        self.payload.clone()
     }
 
     /// Resolve when the appended records are durable (WAL-confirmed).

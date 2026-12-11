@@ -2,7 +2,7 @@
 //! `WriteAheadLog` contract so engine-level tests exercise real
 //! recovery/trim semantics without object storage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,6 +24,11 @@ struct State {
     next_offset: u64,
     /// Inclusive trim watermark (u64::MAX-safe: starts at 0 meaning nothing trimmed).
     trim_offset: u64,
+    /// Confirmations not yet passed to the listener, in offset order, and
+    /// whether a caller is passing them on. One caller drains them at a
+    /// time, so the listener sees offset order and may submit itself.
+    confirms: VecDeque<(StreamRecordBatch, RecordOffset, RecordOffset)>,
+    confirming: bool,
 }
 
 /// An in-memory `WriteAheadLog`. Appends are durable-in-memory and confirm
@@ -33,8 +38,6 @@ pub struct MemoryWriteAheadLog {
     uri: String,
     started: AtomicBool,
     state: Mutex<State>,
-    /// Confirm hook. Appends confirm inline, so it runs under the state lock to keep
-    /// callbacks in offset order (the `AppendListener` contract).
     append_listener: Mutex<Option<AppendListener>>,
 }
 
@@ -48,8 +51,42 @@ impl MemoryWriteAheadLog {
                 records: BTreeMap::new(),
                 next_offset: 0,
                 trim_offset: 0,
+                confirms: VecDeque::new(),
+                confirming: false,
             }),
             append_listener: Mutex::new(None),
+        }
+    }
+
+    /// Passes confirmations to the listener in offset order, unless another
+    /// call is passing them on already, which then takes these as well.
+    fn confirm(&self) {
+        {
+            let mut state = self.state.lock().expect("wal state poisoned");
+            if state.confirming {
+                return;
+            }
+            state.confirming = true;
+        }
+
+        loop {
+            let confirmed = {
+                let mut state = self.state.lock().expect("wal state poisoned");
+                let Some(confirmed) = state.confirms.pop_front() else {
+                    state.confirming = false;
+                    return;
+                };
+                confirmed
+            };
+            let listener = self
+                .append_listener
+                .lock()
+                .expect("listener poisoned")
+                .clone();
+            if let Some(listener) = listener {
+                let (record, offset, next) = confirmed;
+                listener(&record, offset, next);
+            }
         }
     }
 
@@ -83,33 +120,32 @@ impl WriteAheadLog for MemoryWriteAheadLog {
 
     fn submit(&self, record: StreamRecordBatch) -> Result<PendingAppend, WalError> {
         self.ensure_started()?;
-        let mut state = self.state.lock().expect("wal state poisoned");
-        let size = (record.encoded().len() as u64 + FRAME_OVERHEAD) as u32;
-        let offset = state.next_offset;
-        state.next_offset += size as u64;
-        let next_offset = state.next_offset;
-        state.records.insert(offset, record.clone());
-        let record_offset = RecordOffset {
-            epoch: self.metadata.epoch,
-            offset,
-            size,
+        let result = {
+            let mut state = self.state.lock().expect("wal state poisoned");
+            let size = (record.encoded().len() as u64 + FRAME_OVERHEAD) as u32;
+            let offset = state.next_offset;
+            state.next_offset += size as u64;
+            let next_offset = state.next_offset;
+            state.records.insert(offset, record.clone());
+            let result = AppendResult {
+                record_offset: RecordOffset {
+                    epoch: self.metadata.epoch,
+                    offset,
+                    size,
+                },
+                next_offset: RecordOffset {
+                    epoch: self.metadata.epoch,
+                    offset: next_offset,
+                    size: 0,
+                },
+            };
+            state
+                .confirms
+                .push_back((record, result.record_offset, result.next_offset));
+            result
         };
-        let result = AppendResult {
-            record_offset,
-            next_offset: RecordOffset {
-                epoch: self.metadata.epoch,
-                offset: next_offset,
-                size: 0,
-            },
-        };
-        if let Some(listener) = self
-            .append_listener
-            .lock()
-            .expect("listener poisoned")
-            .as_ref()
-        {
-            listener(&record, result.record_offset, result.next_offset);
-        }
+
+        self.confirm();
         // Durable the moment it is placed: there is nothing to flush.
         Ok(PendingAppend {
             durable: Box::pin(std::future::ready(Ok(result))),
@@ -200,6 +236,34 @@ mod tests {
 
     fn record(len: usize) -> StreamRecordBatch {
         StreamRecordBatch::from_encoded_unchecked(Bytes::from(vec![0u8; len]))
+    }
+
+    #[tokio::test]
+    async fn a_listener_may_submit_and_still_sees_offset_order() {
+        let wal = std::sync::Arc::new(MemoryWriteAheadLog::new(1, 1));
+        wal.start().await.unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let listener: AppendListener = {
+            let wal = std::sync::Arc::downgrade(&wal);
+            let seen = seen.clone();
+            std::sync::Arc::new(move |_record, offset, _next| {
+                let first = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(offset.offset);
+                    seen.len() == 1
+                };
+                if first && let Some(wal) = wal.upgrade() {
+                    wal.submit(record(8)).unwrap();
+                }
+            })
+        };
+        wal.set_append_listener(listener);
+
+        wal.submit(record(8)).unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0] < seen[1]);
     }
 
     #[tokio::test]

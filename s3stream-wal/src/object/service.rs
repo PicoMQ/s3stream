@@ -204,6 +204,25 @@ impl ObjectWalService {
             config,
         }
     }
+
+    /// Deletes every object of the WAL of `config`'s node, whatever its
+    /// epoch. For a node that will not run again: nothing can be recovered
+    /// from its WAL afterwards.
+    pub async fn delete(
+        storage: &dyn ObjectStorage,
+        config: &ObjectWalConfig,
+    ) -> Result<(), WalError> {
+        let prefix = node_prefix(
+            &config.cluster_id,
+            config.node_id,
+            Some(config.wal_type.as_str()),
+        );
+        let objects = storage.list(&prefix).await?;
+        let paths: Vec<_> = objects.into_iter().map(|object| object.path).collect();
+
+        storage.delete(&paths).await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -273,6 +292,18 @@ impl WriteAheadLog for ObjectWalService {
     async fn trim(&self, offset: RecordOffset) -> Result<(), WalError> {
         tracing::info!(?offset, "trim S3 WAL");
         self.writer.trim(offset).await
+    }
+
+    fn buffered_bytes(&self) -> u64 {
+        self.writer.buffered_bytes()
+    }
+
+    fn max_buffered_bytes(&self) -> u64 {
+        self.config.max_unflushed_bytes
+    }
+
+    fn uploads(&self) -> usize {
+        self.writer.uploads()
     }
 }
 
@@ -371,6 +402,26 @@ mod tests {
         assert!(got.is_empty());
 
         wal.shutdown_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn a_deleted_wal_has_no_object_left() {
+        let storage: Arc<MemoryObjectStorage> = Arc::new(MemoryObjectStorage::new(0));
+        let wal = ObjectWalService::new(storage.clone(), config(1));
+        wal.start().await.unwrap();
+        wal.append(record(1, 0, b"a")).await.unwrap();
+        wal.shutdown_gracefully().await;
+        let later = ObjectWalService::new(storage.clone(), config(2));
+        later.start().await.unwrap();
+        later.append(record(1, 1, b"b")).await.unwrap();
+        later.shutdown_gracefully().await;
+        assert!(!storage.list("").await.unwrap().is_empty());
+
+        ObjectWalService::delete(&*storage, &config(2))
+            .await
+            .unwrap();
+
+        assert!(storage.list("").await.unwrap().is_empty());
     }
 
     /// Trim + recover: only the untrimmed suffix comes back, fake trim records are

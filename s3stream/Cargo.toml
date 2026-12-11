@@ -14,13 +14,8 @@ s3stream-wal = { workspace = true }
 s3stream-core = { workspace = true }
 
 bytes = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
-tracing = { workspace = true }
-
-[dev-dependencies]
-tokio-test = { workspace = true }
 
 [lints]
 workspace = true

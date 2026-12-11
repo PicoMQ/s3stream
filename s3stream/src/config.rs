@@ -21,10 +21,16 @@ pub struct Config {
     pub wal_upload_threshold: u64,
     /// Periodic upload interval (ms), 0 = disabled.
     pub wal_upload_interval_ms: u64,
+    /// How long a flush window is: how often each shard's write path is
+    /// chosen again and direct appends are uploaded.
+    pub flush_interval_ms: u64,
 
     pub block_cache_size: u64,
     /// Bytes of object index blocks kept in memory, across all shards.
     pub index_cache_size: u64,
+    /// Stream handles kept open. The least recently used idle ones are
+    /// closed over this, and a stream is opened again when it is next used.
+    pub max_open_streams: usize,
 
     pub object_block_size: usize,
     pub object_part_size: usize,
@@ -48,8 +54,10 @@ impl Default for Config {
             wal_cache_size: 200 * 1024 * 1024,
             wal_upload_threshold: 100 * 1024 * 1024,
             wal_upload_interval_ms: 0,
+            flush_interval_ms: 250,
             block_cache_size: 100 * 1024 * 1024,
             index_cache_size: 64 * 1024 * 1024,
+            max_open_streams: 100_000,
             object_block_size: 1024 * 1024,
             object_part_size: 16 * 1024 * 1024,
             compaction_interval_ms: 60 * 1000,
@@ -61,19 +69,21 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Validate cross-field invariants before wiring the engine.
+    /// Validate the config before wiring the engine.
     ///
-    /// - `walUploadThreshold > walCacheSize` → error (same message shape).
-    ///   allocator budget to check, so that clause is intentionally not ported.
-    ///
-    /// `GlobalNetworkBandwidthLimiters#setup`) runs at build time in
-    /// `build_network_limiters` when throttling is enabled.
+    /// - `walUploadThreshold > walCacheSize` → error.
+    /// - `flushIntervalMs == 0` → error.
     pub fn validate(&self) -> Result<(), StreamError> {
         if self.wal_upload_threshold > self.wal_cache_size {
             return Err(StreamError::Unexpected(format!(
                 "walUploadThreshold {} exceeds walCacheSize {}",
                 self.wal_upload_threshold, self.wal_cache_size
             )));
+        }
+        if self.flush_interval_ms == 0 {
+            return Err(StreamError::Unexpected(
+                "flushIntervalMs must be above zero".into(),
+            ));
         }
         Ok(())
     }
@@ -90,6 +100,16 @@ mod tests {
         config.wal_upload_threshold = config.wal_cache_size + 1;
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("exceeds walCacheSize"));
+    }
+
+    #[test]
+    fn validate_rejects_a_flush_interval_of_zero() {
+        let config = Config {
+            flush_interval_ms: 0,
+            ..Config::default()
+        };
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("flushIntervalMs"));
     }
 
     #[test]
